@@ -12,6 +12,9 @@ from advanced_flow import book_stream, spot_stream
 from brti_history import run as run_history, valid as valid_history_bar
 from scalp_chart import ScalpChart
 from smc import evaluate, Journal
+from probability import estimate, Tracker
+PROB=Tracker()
+PROB_TICKS={}
 PAPER=Journal()
 SMC_STATE={}
 SCALP=ScalpChart()
@@ -93,6 +96,9 @@ def benchmark(msg):
         if prev and t<=prev['source_at']:return
         STATE['benchmark']={'price':p,'source_at':t,'avg':num(avg.get('value')),'avg_count':avg.get('window_size'),'final':num(final.get('value')),'final_count':final.get('window_size'),'final_end':math.ceil(t/900)*900 if final else None}
         SCALP.live(t,p)
+        PROB_TICKS[int(t)]=p
+        for k in list(PROB_TICKS):
+            if k<int(t)-120:del PROB_TICKS[k]
         b=BARS.setdefault(minute,{'o':p,'h':p,'l':p,'c':p,'first':t,'last':t,'count':0}); b.update(h=max(b['h'],p),l=min(b['l'],p),c=p,last=t,count=b['count']+1)
         for k in list(BARS):
             if k<minute-HISTORY:del BARS[k]
@@ -184,7 +190,17 @@ def poll():
                 SMC_STATE.update(evaluate(frames,alignment,STATE,now),at=now)
                 PAPER.load(LOG.parent/'paper_v7.jsonl')
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
-            if now>=next_settle:settle();next_settle=now+30
+                PROB.load(LOG.parent/'probability_v9.jsonl')
+                PROB.observe(estimate(STATE,BARS,PROB_TICKS,now),now)
+            if now>=next_settle:
+                settle()
+                with LOCK: pending=PROB.pending(now)
+                for row in pending:
+                    try:
+                        outcome=get('/markets/'+quote(row['ticker'],safe=''))['market'].get('result')
+                        with LOCK:PROB.grade(row,outcome)
+                    except Exception:continue
+                next_settle=now+30
             time.sleep(3)
         except Exception as exc:
             with LOCK:STATE['market_error']=type(exc).__name__
@@ -237,6 +253,8 @@ def snapshot():
             s['flow']=flow
         s['smc']=dict(SMC_STATE) if now-SMC_STATE.get('at',0)<=8 else {}
         s['paper']=PAPER.summary()
+        s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
+        s['probability_stats']=PROB.summary()
         s.pop('trade_flow',None)
         return s
 
