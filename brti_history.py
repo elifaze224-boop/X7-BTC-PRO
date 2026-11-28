@@ -50,10 +50,14 @@ def candles(response,now,lower=None,upper=None):
 def valid(k,b):
     return b['first']<=k*60+3 and b['last']>=k*60+56 and b['count']>=45
 
-def run(base,sign,bars,state,lock,invalidate):
+def run(base,sign,bars,state,lock,invalidate,fast_history=None):
     def fetch(path,params,lower=None,upper=None):
         r=requests.get(base+path,params=params,headers=sign('/trade-api/v2'+path),timeout=(8,35));r.raise_for_status()
-        return candles(r.json(),time.time(),lower,upper)
+        payload=r.json(); now=time.time()
+        if fast_history is not None and (lower is None or lower*60>=now-4*3600):
+            pairs=ticks(payload)
+            with lock:fast_history(pairs,now)
+        return candles(payload,now,lower,upper)
     def publish(rows):
         with lock:
             for k,b in rows.items():
@@ -92,7 +96,7 @@ def run(base,sign,bars,state,lock,invalidate):
         try:
             last=int(time.time()//60)-1
             with lock:missing=any(k not in bars or not valid(k,bars[k]) for k in range(last-21,last+1))
-            if missing:
+            if missing or fast_history is not None:
                 rows=fetch('/cfbenchmarks/values',{'id':'BRTI'});publish(rows)
                 status(recent_status='Recent gap repair checked' if rows else 'Recent history returned no complete candles')
         except Exception as e:status(recent_status='Recent gap repair unavailable: '+reason(e))

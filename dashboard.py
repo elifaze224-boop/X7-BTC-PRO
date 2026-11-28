@@ -9,6 +9,8 @@ import requests, websockets
 from pivot_projection import projection, HISTORY
 from order_flow import run as run_order_flow, stream_trades
 from brti_history import run as run_history, valid as valid_history_bar
+from scalp_chart import ScalpChart
+SCALP=ScalpChart()
 PIVOT_CACHE = {"minute": None, "value": None}
 CHART_CACHE = {"rows": []}
 from cryptography.hazmat.primitives import hashes, serialization
@@ -86,13 +88,16 @@ def benchmark(msg):
         prev=STATE['benchmark']
         if prev and t<=prev['source_at']:return
         STATE['benchmark']={'price':p,'source_at':t,'avg':num(avg.get('value')),'avg_count':avg.get('window_size'),'final':num(final.get('value')),'final_count':final.get('window_size'),'final_end':math.ceil(t/900)*900 if final else None}
+        SCALP.live(t,p)
         b=BARS.setdefault(minute,{'o':p,'h':p,'l':p,'c':p,'first':t,'last':t,'count':0}); b.update(h=max(b['h'],p),l=min(b['l'],p),c=p,last=t,count=b['count']+1)
         for k in list(BARS):
             if k<minute-HISTORY:del BARS[k]
 
 async def stream(key_id,key):
-    def invalidate(): PIVOT_CACHE['minute']=None
-    threading.Thread(target=run_history,args=(BASE,lambda path:auth(key_id,key,path),BARS,STATE,LOCK,invalidate),daemon=True).start()
+    def invalidate():
+        PIVOT_CACHE['minute']=None
+        SCALP.rev+=1; SCALP.cache.clear()
+    threading.Thread(target=run_history,args=(BASE,lambda path:auth(key_id,key,path),BARS,STATE,LOCK,invalidate,SCALP.history),daemon=True).start()
     await asyncio.gather(benchmark_stream(key_id,key), stream_trades(WS,lambda:auth(key_id,key),STATE,LOCK))
 
 async def benchmark_stream(key_id,key):
@@ -212,6 +217,7 @@ def snapshot():
         s['chart_bars']=CHART_CACHE['rows']
         current=BARS.get(minute); bench=s.get('benchmark')
         s['chart_live']=dict(t=minute*60,**{k:current[k] for k in ('o','h','l','c')},partial=True,started_late=current['first']>minute*60+3) if current and bench and now-bench['source_at']<=5 and s['feed']=='Streaming BRTI' else None
+        s['chart_frames'],s['alignment']=SCALP.snapshot(now,BARS,bool(bench and now-bench['source_at']<=5 and s['feed']=='Streaming BRTI'))
         market_ticker=(s.get('market') or {}).get('ticker')
         if market_ticker:
             flow=dict(s.get('flow') or {}) if (s.get('flow') or {}).get('ticker')==market_ticker else {'ticker':market_ticker,'book':None,'book_error':''}
