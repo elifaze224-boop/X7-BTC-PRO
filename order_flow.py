@@ -60,7 +60,8 @@ class TradeWindow:
             if side=='yes':yes+=q
             elif side=='no':no+=q
             else:unknown+=q
-        return dict(yes=yes,no=no,unknown=unknown,delta=yes-no,yes_pct=100*yes/(yes+no) if yes+no else None,complete=True,count=count,window_end=now),''
+        large=sorted((dict(side=side,size=q,t=t) for t,side,q in self.rows.values() if t<=now and q>=500),key=lambda r:r['t'],reverse=True)
+        return dict(yes=yes,no=no,unknown=unknown,delta=yes-no,yes_pct=100*yes/(yes+no) if yes+no else None,complete=True,count=count,window_end=now,large_count=len(large),large=large[:8]),''
 
 async def stream_trades(ws_url,auth_headers,state,lock):
     # Independent connection: trade reconnects do not interrupt the BRTI stream.

@@ -8,6 +8,7 @@ from urllib.parse import quote
 import requests, websockets
 from pivot_projection import projection, HISTORY
 from order_flow import run as run_order_flow, stream_trades
+from advanced_flow import book_stream, spot_stream
 from brti_history import run as run_history, valid as valid_history_bar
 from scalp_chart import ScalpChart
 from smc import evaluate, Journal
@@ -101,7 +102,7 @@ async def stream(key_id,key):
         PIVOT_CACHE['minute']=None
         SCALP.rev+=1; SCALP.cache.clear()
     threading.Thread(target=run_history,args=(BASE,lambda path:auth(key_id,key,path),BARS,STATE,LOCK,invalidate,SCALP.history),daemon=True).start()
-    await asyncio.gather(benchmark_stream(key_id,key), stream_trades(WS,lambda:auth(key_id,key),STATE,LOCK))
+    await asyncio.gather(benchmark_stream(key_id,key), stream_trades(WS,lambda:auth(key_id,key),STATE,LOCK), book_stream(WS,lambda:auth(key_id,key),STATE,LOCK), spot_stream(STATE,LOCK))
 
 async def benchmark_stream(key_id,key):
     delay=2
