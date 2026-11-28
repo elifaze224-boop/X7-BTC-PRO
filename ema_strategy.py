@@ -84,7 +84,7 @@ class Trial:
             with self.path.open('a') as f:f.write(json.dumps(r,allow_nan=False)+'\n')
             self.rows[r['signal_id']]=r
         except OSError:self.error='Trial journal write failed'
-    def update(self,s,state,now):
+    def update(self,s,state,now,exit_check=None):
         m=state.get('market') or {};q=state.get('quote') or {};b=state.get('benchmark') or {};ticker=m.get('ticker');bid=num(q.get('yes_bid_dollars'));ask=num(q.get('yes_ask_dollars'));price=num(b.get('price'))
         bench_fresh=bool(state.get('feed')=='Streaming BRTI' and 0<=now-b.get('source_at',0)<=5 and price is not None)
         fresh=bool(bench_fresh and ticker and q.get('ticker')==ticker and 0<=now-q.get('at',0)<=5 and bid is not None and ask is not None and 0<bid<=ask<1 and not state.get('market_error') and 0<=now-state.get('market_at',0)<=15)
@@ -95,6 +95,7 @@ class Trial:
             if not reason and bench_fresh and ticker==r['ticker']:
                 if price<=r['btc_stop'] if r['side']=='yes' else price>=r['btc_stop']:reason='BTC stop'
                 elif price>=r['btc_target'] if r['side']=='yes' else price<=r['btc_target']:reason='BTC target'
+            if not reason and fresh and ticker==r['ticker'] and exit_check:reason=exit_check(r)
             if not reason and s.get('side') and s['side']!=r['side'] and s.get('ticker')==r['ticker']:reason='Opposite signal'
             if not reason and now>=r['due']:reason='60s time exit'
             if reason and not r.get('exit_trigger'):

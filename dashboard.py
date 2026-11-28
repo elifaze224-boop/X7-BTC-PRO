@@ -16,11 +16,15 @@ from signal_assistant import signal as smc_signal
 from ema_strategy import annotate as ema_annotate, signal as ema_signal, Trial
 from confluence import evaluate as confluence_evaluate, prepared as prepared_evaluate
 from research import Research
+from momentum import pressure, ExitMonitor
+EXIT_MONITOR=ExitMonitor()
+SHADOW_MONITOR=ExitMonitor()
+MOMENTUM={}
 RESEARCH=Research()
 POLL_SIGNALS={}
 PREPARE_MEMORY={}
 EMA_TRIALS={step:Trial() for step in (60,10,30)}
-CONF_TRIALS={name:Trial() for name in ('flow30','confluence30','prepare30')}
+CONF_TRIALS={name:Trial() for name in ('flow30','confluence30','prepare30','exit30')}
 from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
 PROB=Tracker()
@@ -195,6 +199,19 @@ def update_confluence(rows,now):
     trial=CONF_TRIALS['prepare30'];trial.load(LOG.parent/'prepare30_v15.jsonl');trial.update(prep,STATE,now)
     if prep.get('direction') in ('UP','DOWN') and prep.get('signal_id') not in trial.rows:
         prep.update(direction='WAIT',side=None,signal_id=None,reason='Paper position already open or journal unavailable')
+    # Paired shadow entries use accepted V15 signals only. Exit variant cannot reopen the same signal.
+    flows=pressure(STATE,now)
+    rsi=rows[-1].get('rsi') if rows and rows[-1].get('t')==int(now//30)*30-30 else None
+    open_rows=[r for r in trial.rows.values() if r['status']=='open']
+    EXIT_MONITOR.prune({r['signal_id'] for r in open_rows})
+    warning=EXIT_MONITOR.evaluate(open_rows[0],flows,rsi,STATE,now) if open_rows else {'status':'IDLE','at':now,'reasons':[]}
+    shadow=CONF_TRIALS['exit30'];shadow.load(LOG.parent/'exit30_v17.jsonl')
+    SHADOW_MONITOR.prune({r['signal_id'] for r in shadow.rows.values() if r['status']=='open'})
+    def exit_check(r):
+        w=SHADOW_MONITOR.evaluate(r,flows,rsi,STATE,now)
+        return 'V17 sustained opposing flow' if w['exit'] else None
+    shadow.update(prep,STATE,now,exit_check=exit_check)
+    MOMENTUM.update(flows=flows,warning=warning)
     return prep,prep_details
 
 def poll():
@@ -312,6 +329,7 @@ def snapshot():
         else:
             s['signal']={'direction':'WAIT','reason':'Waiting for fresh background scan','at':now,'ticker':market_ticker};s['confluence']={};s['ema_shadow']={'direction':'WAIT'}
         s['confluence_trials']={name:trial.summary() for name,trial in CONF_TRIALS.items()}
+        s['momentum']={'flows':pressure(STATE,now),'warning':MOMENTUM.get('warning') if valid and 0<=now-(MOMENTUM.get('warning') or {}).get('at',0)<=8 else {'status':'STALE','reasons':['Waiting for background scan']}}
         s['research']=RESEARCH.summary(now)
         s['ema_trial']={str(step):trial.summary() for step,trial in EMA_TRIALS.items()}
         s['paper']=PAPER.summary()
@@ -332,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK: body=RESEARCH.export()
             except (OSError,ValueError,RuntimeError,sqlite3.Error):self.send_error(503);return
             self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-research.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
-        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv','/export/prepare30.csv'):
+        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv','/export/prepare30.csv','/export/exit30.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
             with LOCK:
                 trial=EMA_TRIALS[int(kind[3:])] if kind.startswith('ema') else CONF_TRIALS.get(kind)

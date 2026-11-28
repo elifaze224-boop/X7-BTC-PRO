@@ -123,7 +123,11 @@ class SpotWindow:
         remain=max(0,math.ceil(60-(now-self.started)))
         if remain:return None,f'BTC spot warming up: {remain}s'
         rows=[r for r in self.rows.values() if r[0]<=now];buy=sum(q for t,s,q,p in rows if s=='buy');sell=sum(q for t,s,q,p in rows if s=='sell')
-        return {'buy':buy,'sell':sell,'delta':buy-sell,'buy_pct':100*buy/(buy+sell) if buy+sell else None,'count':len(rows),'at':now,'notional':sum(q*p for t,s,q,p in rows)},'Live Coinbase BTC-USD trades'
+        windows={}
+        for seconds in (10,30,60):
+            subset=[r for r in rows if r[0]>now-seconds];y=sum(q for t,s,q,p in subset if s=='buy');n=sum(q for t,s,q,p in subset if s=='sell')
+            windows[str(seconds)]=dict(pct=100*y/(y+n) if y+n else None,count=len(subset),buy=y,sell=n)
+        return {'buy':buy,'sell':sell,'delta':buy-sell,'buy_pct':100*buy/(buy+sell) if buy+sell else None,'count':len(rows),'at':now,'notional':sum(q*p for t,s,q,p in rows),'windows':windows},'Live Coinbase BTC-USD trades'
 
 async def spot_stream(state,lock):
     def publish(data,status):
