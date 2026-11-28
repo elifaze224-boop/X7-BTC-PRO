@@ -8,6 +8,7 @@ from urllib.parse import quote
 import requests, websockets
 from pivot_projection import projection, HISTORY
 from order_flow import run as run_order_flow, stream_trades
+from brti_history import run as run_history, valid as valid_history_bar
 PIVOT_CACHE = {"minute": None, "value": None}
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
@@ -31,8 +32,8 @@ def stamp(x):
 def get(path,params=None):
     r=requests.get(BASE+path,params=params,timeout=8); r.raise_for_status(); return r.json()
 
-def auth(key_id,key):
-    ts=str(int(time.time()*1000)); msg=(ts+'GET'+'/trade-api/ws/v2').encode()
+def auth(key_id,key,path='/trade-api/ws/v2'):
+    ts=str(int(time.time()*1000)); msg=(ts+'GET'+path).encode()
     if isinstance(key,rsa.RSAPrivateKey):
         sig=key.sign(msg,padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=32),hashes.SHA256())
     elif isinstance(key,ed25519.Ed25519PrivateKey): sig=key.sign(msg)
@@ -89,6 +90,8 @@ def benchmark(msg):
             if k<minute-HISTORY:del BARS[k]
 
 async def stream(key_id,key):
+    def invalidate(): PIVOT_CACHE['minute']=None
+    threading.Thread(target=run_history,args=(BASE,lambda path:auth(key_id,key,path),BARS,STATE,LOCK,invalidate),daemon=True).start()
     await asyncio.gather(benchmark_stream(key_id,key), stream_trades(WS,lambda:auth(key_id,key),STATE,LOCK))
 
 async def benchmark_stream(key_id,key):
@@ -179,6 +182,8 @@ def snapshot():
         if PIVOT_CACHE['minute']!=minute:
             PIVOT_CACHE.update(minute=minute,value=projection(BARS,now))
         s['pivot']=dict(PIVOT_CACHE['value'])
+        s['history_status']=dict(STATE.get('history_status') or {})
+        s['history_chart']=[[k*60+59,b['c']] for k,b in sorted(BARS.items()) if minute-60<=k<minute and valid_history_bar(k,b)]
         market_ticker=(s.get('market') or {}).get('ticker')
         if market_ticker:
             flow=dict(s.get('flow') or {}) if (s.get('flow') or {}).get('ticker')==market_ticker else {'ticker':market_ticker,'book':None,'book_error':''}
