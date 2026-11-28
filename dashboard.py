@@ -10,6 +10,9 @@ from pivot_projection import projection, HISTORY
 from order_flow import run as run_order_flow, stream_trades
 from brti_history import run as run_history, valid as valid_history_bar
 from scalp_chart import ScalpChart
+from smc import evaluate, Journal
+PAPER=Journal()
+SMC_STATE={}
 SCALP=ScalpChart()
 PIVOT_CACHE = {"minute": None, "value": None}
 CHART_CACHE = {"rows": []}
@@ -175,6 +178,11 @@ def poll():
             with LOCK:
                 STATE.update(market=m,market_at=now,market_error='')
                 if m:observe(m,now)
+                bench=STATE.get('benchmark')
+                frames,alignment=SCALP.snapshot(now,BARS,bool(bench and now-bench['source_at']<=5 and STATE['feed']=='Streaming BRTI'))
+                SMC_STATE.update(evaluate(frames,alignment,STATE,now),at=now)
+                PAPER.load(LOG.parent/'paper_v7.jsonl')
+                PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
             if now>=next_settle:settle();next_settle=now+30
             time.sleep(3)
         except Exception as exc:
@@ -226,6 +234,8 @@ def snapshot():
                 flow.update(trades=trade.get('trades'),trades_error=trade.get('trades_error',''))
             else:flow.update(trades=None,trades_error='Waiting for fresh live trade feed')
             s['flow']=flow
+        s['smc']=dict(SMC_STATE) if now-SMC_STATE.get('at',0)<=8 else {}
+        s['paper']=PAPER.summary()
         s.pop('trade_flow',None)
         return s
 
