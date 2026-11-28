@@ -14,7 +14,9 @@ from scalp_chart import ScalpChart
 from smc import evaluate, Journal
 from signal_assistant import signal as smc_signal
 from ema_strategy import annotate as ema_annotate, signal as ema_signal, Trial
-EMA_TRIALS={step:Trial() for step in (60,10)}
+from confluence import evaluate as confluence_evaluate
+EMA_TRIALS={step:Trial() for step in (60,10,30)}
+CONF_TRIALS={name:Trial() for name in ('flow30','confluence30')}
 from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
 PROB=Tracker()
@@ -174,6 +176,19 @@ def settle():
             with LOCK:RESULTS[ticker]=row; PENDING.pop(ticker,None)
         except Exception:continue
 
+def update_confluence(rows,now):
+    minute=int(now//60)
+    if PIVOT_CACHE['minute']!=minute:
+        PIVOT_CACHE.update(minute=minute,value=projection(BARS,now))
+        CHART_CACHE['rows']=chart_history(now)
+    base=ema_signal(rows,STATE,now,30)
+    flow,full,details=confluence_evaluate(base,rows,STATE,PIVOT_CACHE['value'],now)
+    for name,sig in (('flow30',flow),('confluence30',full)):
+        trial=CONF_TRIALS[name];trial.load(LOG.parent/(name+'_v14.jsonl'));trial.update(sig,STATE,now)
+        if sig.get('signal_id') not in trial.rows and sig['direction']!='WAIT':
+            sig.update(direction='WAIT',side=None,signal_id=None,reason='Paper position already open or journal unavailable')
+    return full,details
+
 def poll():
     threading.Thread(target=performance_worker,args=(get,BARS,STATE,LOCK),daemon=True).start()
     threading.Thread(target=run_order_flow,args=(get,STATE,LOCK),daemon=True).start()
@@ -196,6 +211,7 @@ def poll():
                 for step,trial in EMA_TRIALS.items():
                     trial.load(LOG.parent/f'ema_atr_{step}.jsonl')
                     trial.update(ema_signal(ema_annotate(frames[str(step)]['rows'],step),STATE,now,step),STATE,now)
+                update_confluence(ema_annotate(frames['30']['rows'],30),now)
                 PAPER.load(LOG.parent/'paper_v7.jsonl')
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
                 PROB.load(LOG.parent/'probability_v9.jsonl')
@@ -272,7 +288,8 @@ def snapshot():
             if sig.get('signal_id') not in trial.rows and sig['direction']!='WAIT':
                 sig.update(direction='WAIT',reason='Paper position already open or journal unavailable',signal_id=None)
             signals[step]=sig
-        s['signal']=signals[60]
+        s['signal'],s['confluence']=update_confluence(s['chart_frames']['30']['rows'],now)
+        s['confluence_trials']={name:trial.summary() for name,trial in CONF_TRIALS.items()}
         s['ema_shadow']=signals[10]
         s['ema_trial']={str(step):trial.summary() for step,trial in EMA_TRIALS.items()}
         s['paper']=PAPER.summary()
@@ -288,9 +305,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
-        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv'):
+        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
-            with LOCK:body=export_csv('scalp' if kind.startswith('ema') else kind,list(EMA_TRIALS[int(kind[3:])].rows.values()) if kind.startswith('ema') else list(PAPER.rows.values()),list(PROB.rows.values()),STATE.get('performance_history') or {})
+            with LOCK:
+                trial=EMA_TRIALS[int(kind[3:])] if kind.startswith('ema') else CONF_TRIALS.get(kind)
+                body=export_csv('scalp' if trial is not None else kind,list(trial.rows.values()) if trial is not None else list(PAPER.rows.values()),list(PROB.rows.values()),STATE.get('performance_history') or {})
             self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-'+kind+'.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         else:self.send_error(404);return
         self.send_response(200);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
