@@ -10,6 +10,7 @@ from pivot_projection import projection, HISTORY
 from order_flow import run as run_order_flow, stream_trades
 from brti_history import run as run_history, valid as valid_history_bar
 PIVOT_CACHE = {"minute": None, "value": None}
+CHART_CACHE = {"rows": []}
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
 
@@ -175,15 +176,42 @@ def poll():
             with LOCK:STATE['market_error']=type(exc).__name__
             ticker=None;time.sleep(10)
 
+def chart_history(now):
+    """Historical one-minute OHLC + completed-bar indicators. Never bridge gaps."""
+    minute=int(now//60); out=[]; segment=[]; prev=None
+    for k in range(minute-300,minute):
+        b=BARS.get(k)
+        if not b or not valid_history_bar(k,b):
+            segment=[]; prev=None; continue
+        segment.append(b); segment=segment[-180:]
+        if k<minute-120:continue
+        row={'t':k*60,'o':b['o'],'h':b['h'],'l':b['l'],'c':b['c']}
+        c=[x['c'] for x in segment]
+        for n in (9,21):
+            row['e'+str(n)]=ema(c,n) if len(c)>=n else None
+        if len(c)>=15:
+            d=[y-x for x,y in zip(c,c[1:])]; g=sum(max(x,0) for x in d[:14])/14; l=sum(max(-x,0) for x in d[:14])/14
+            for x in d[14:]:g=(g*13+max(x,0))/14;l=(l*13+max(-x,0))/14
+            row['rsi']=50 if g==l==0 else 100 if l==0 else 100-100/(1+g/l)
+        if len(segment)>=13:
+            hi=max(x['h'] for x in segment[-13:-1]); lo=min(x['l'] for x in segment[-13:-1]); row.update(res=hi,sup=lo)
+            sl=b['l']<lo and b['c']>lo; sh=b['h']>hi and b['c']<hi
+            row['event']='Bullish break' if b['c']>hi else 'Bearish break' if b['c']<lo else 'Both swept' if sl and sh else 'Low swept' if sl else 'High swept' if sh else None
+        out.append(row)
+    return out
+
 def snapshot():
     with LOCK:
         now=time.time(); s=dict(STATE); s['now']=now; s['technical']=technical(now); s['sample']=len(RESULTS); s['correct']=sum(int(x['correct']) for x in RESULTS.values()); s['pending']=len(PENDING)
         minute=int(now//60)
         if PIVOT_CACHE['minute']!=minute:
             PIVOT_CACHE.update(minute=minute,value=projection(BARS,now))
+            CHART_CACHE['rows']=chart_history(now)
         s['pivot']=dict(PIVOT_CACHE['value'])
         s['history_status']=dict(STATE.get('history_status') or {})
-        s['history_chart']=[[k*60+59,b['c']] for k,b in sorted(BARS.items()) if minute-60<=k<minute and valid_history_bar(k,b)]
+        s['chart_bars']=CHART_CACHE['rows']
+        current=BARS.get(minute); bench=s.get('benchmark')
+        s['chart_live']=dict(t=minute*60,**{k:current[k] for k in ('o','h','l','c')},partial=True,started_late=current['first']>minute*60+3) if current and bench and now-bench['source_at']<=5 and s['feed']=='Streaming BRTI' else None
         market_ticker=(s.get('market') or {}).get('ticker')
         if market_ticker:
             flow=dict(s.get('flow') or {}) if (s.get('flow') or {}).get('ticker')==market_ticker else {'ticker':market_ticker,'book':None,'book_error':''}
