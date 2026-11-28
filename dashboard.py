@@ -12,7 +12,9 @@ from advanced_flow import book_stream, spot_stream
 from brti_history import run as run_history, valid as valid_history_bar
 from scalp_chart import ScalpChart
 from smc import evaluate, Journal
-from signal_assistant import signal as scalp_signal
+from signal_assistant import signal as smc_signal
+from ema_strategy import annotate as ema_annotate, signal as ema_signal, Trial
+EMA_TRIALS={step:Trial() for step in (60,10)}
 from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
 PROB=Tracker()
@@ -191,6 +193,9 @@ def poll():
                 bench=STATE.get('benchmark')
                 frames,alignment=SCALP.snapshot(now,BARS,bool(bench and now-bench['source_at']<=5 and STATE['feed']=='Streaming BRTI'))
                 SMC_STATE.update(evaluate(frames,alignment,STATE,now),at=now)
+                for step,trial in EMA_TRIALS.items():
+                    trial.load(LOG.parent/f'ema_atr_{step}.jsonl')
+                    trial.update(ema_signal(ema_annotate(frames[str(step)]['rows'],step),STATE,now,step),STATE,now)
                 PAPER.load(LOG.parent/'paper_v7.jsonl')
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
                 PROB.load(LOG.parent/'probability_v9.jsonl')
@@ -256,7 +261,20 @@ def snapshot():
             s['flow']=flow
         s['smc']=dict(SMC_STATE) if now-SMC_STATE.get('at',0)<=8 else {}
         # Evaluate the current completed candles and fresh trade/quote state, not a cached prior contract.
-        s['signal']=scalp_signal(evaluate(s['chart_frames'],s['alignment'],STATE,now),STATE,now)
+        s['smc_signal']=smc_signal(evaluate(s['chart_frames'],s['alignment'],STATE,now),STATE,now)
+        # Copy frame rows; never mutate the cached chart objects.
+        s['chart_frames']={k:dict(v,rows=ema_annotate(v['rows'],int(k))) for k,v in s['chart_frames'].items()}
+        signals={}
+        for step,trial in EMA_TRIALS.items():
+            sig=ema_signal(s['chart_frames'][str(step)]['rows'],STATE,now,step)
+            trial.load(LOG.parent/f'ema_atr_{step}.jsonl')
+            trial.update(sig,STATE,now)
+            if sig.get('signal_id') not in trial.rows and sig['direction']!='WAIT':
+                sig.update(direction='WAIT',reason='Paper position already open or journal unavailable',signal_id=None)
+            signals[step]=sig
+        s['signal']=signals[60]
+        s['ema_shadow']=signals[10]
+        s['ema_trial']={str(step):trial.summary() for step,trial in EMA_TRIALS.items()}
         s['paper']=PAPER.summary()
         s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
         s['probability_stats']=PROB.summary()
@@ -270,9 +288,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
-        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv'):
+        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
-            with LOCK:body=export_csv(kind,list(PAPER.rows.values()),list(PROB.rows.values()),STATE.get('performance_history') or {})
+            with LOCK:body=export_csv('scalp' if kind.startswith('ema') else kind,list(EMA_TRIALS[int(kind[3:])].rows.values()) if kind.startswith('ema') else list(PAPER.rows.values()),list(PROB.rows.values()),STATE.get('performance_history') or {})
             self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-'+kind+'.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         else:self.send_error(404);return
         self.send_response(200);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
