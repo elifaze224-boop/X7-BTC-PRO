@@ -41,7 +41,7 @@ def annotate(rows,step):
         out.append(b);last=b
     return out
 
-def signal(rows,state,now,step=60):
+def signal(rows,state,now,step=60,max_age=10):
     m=state.get('market') or {};b=state.get('benchmark') or {};q=state.get('quote') or {};ticker=m.get('ticker');last=rows[-1] if rows else {}
     result=dict(direction='WAIT',reason='Waiting for fresh benchmark and market',at=now,ticker=ticker,step=step,fast=last.get('ema5'),slow=last.get('ema13'),atr=last.get('atr14'))
     def wait(reason):return dict(result,reason=reason)
@@ -54,7 +54,7 @@ def signal(rows,state,now,step=60):
     if left<90:return wait('Less than 90 seconds left; new scalp blocked')
     if not last.get('ema_signal'):return wait('Weak EMA separation; crossover filtered' if last.get('ema_raw') else 'Waiting for EMA5/13 crossover + candle confirmation')
     # Fresh closed-bar signal only. No late entries on old crossovers.
-    if now-end>10 or end<now+left-900:return wait('Crossover expired or predates contract')
+    if now-end>max_age or end<now+left-900:return wait('Crossover expired or predates contract')
     side='yes' if last['ema_signal']=='up' else 'no'
     bid=num(q.get('yes_bid_dollars'));ask=num(q.get('yes_ask_dollars'));price=num(b.get('price'))
     if q.get('ticker')!=ticker or not 0<=now-q.get('at',0)<=5 or bid is None or ask is None or not 0<bid<=ask<1 or ask-bid>.05+1e-9:return wait('Crossover found; waiting for fresh quote / spread ≤ 5¢')

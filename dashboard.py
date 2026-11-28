@@ -14,9 +14,10 @@ from scalp_chart import ScalpChart
 from smc import evaluate, Journal
 from signal_assistant import signal as smc_signal
 from ema_strategy import annotate as ema_annotate, signal as ema_signal, Trial
-from confluence import evaluate as confluence_evaluate
+from confluence import evaluate as confluence_evaluate, prepared as prepared_evaluate
+PREPARE_MEMORY={}
 EMA_TRIALS={step:Trial() for step in (60,10,30)}
-CONF_TRIALS={name:Trial() for name in ('flow30','confluence30')}
+CONF_TRIALS={name:Trial() for name in ('flow30','confluence30','prepare30')}
 from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
 PROB=Tracker()
@@ -187,7 +188,11 @@ def update_confluence(rows,now):
         trial=CONF_TRIALS[name];trial.load(LOG.parent/(name+'_v14.jsonl'));trial.update(sig,STATE,now)
         if sig.get('signal_id') not in trial.rows and sig['direction']!='WAIT':
             sig.update(direction='WAIT',side=None,signal_id=None,reason='Paper position already open or journal unavailable')
-    return full,details
+    prep,prep_details=prepared_evaluate(rows,STATE,PIVOT_CACHE['value'],now,PREPARE_MEMORY)
+    trial=CONF_TRIALS['prepare30'];trial.load(LOG.parent/'prepare30_v15.jsonl');trial.update(prep,STATE,now)
+    if prep.get('direction') in ('UP','DOWN') and prep.get('signal_id') not in trial.rows:
+        prep.update(direction='WAIT',side=None,signal_id=None,reason='Paper position already open or journal unavailable')
+    return prep,prep_details
 
 def poll():
     threading.Thread(target=performance_worker,args=(get,BARS,STATE,LOCK),daemon=True).start()
@@ -305,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
-        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv'):
+        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv','/export/prepare30.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
             with LOCK:
                 trial=EMA_TRIALS[int(kind[3:])] if kind.startswith('ema') else CONF_TRIALS.get(kind)

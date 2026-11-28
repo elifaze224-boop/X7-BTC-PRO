@@ -30,3 +30,37 @@ def evaluate(base, rows, state, pivot, now):
             result.update(direction='WAIT',side=None,signal_id=None,reason=base.get('reason') if not side else 'Waiting for '+', '.join(x for x in keys if not checks[x]))
         return result
     return variant('flow30',('signal','coinbase','kalshi')),variant('confluence30',tuple(checks)),details
+
+
+def prepared(rows,state,pivot,now,memory):
+    """V15 trial: retain a closed 30s marker for its entire following bar.
+    No orders, no preparation from an unfinished bar, no alert on stale data.
+    """
+    from ema_strategy import signal
+    base=signal(rows,state,now,30,max_age=30)
+    last=rows[-1] if rows else {}
+    marker=last.get('ema_signal')
+    ticker=(state.get('market') or {}).get('ticker')
+    end=int(now//30)*30
+    identity=(ticker,last.get('t'),marker)
+    if memory.get('id')!=identity:
+        memory.clear();memory.update(id=identity,invalid=False)
+    # Once a reference stop/target is observed, do not resurrect the setup.
+    b=state.get('benchmark') or {}; price=num(b.get('price'))
+    low=num(last.get('btc_stop')); high=num(last.get('btc_target'))
+    live=state.get('feed')=='Streaming BRTI' and 0<=now-b.get('source_at',0)<=5
+    if marker and live and price is not None and low is not None and high is not None and not min(low,high)<price<max(low,high):
+        memory['invalid']=True
+    _,full,details=evaluate(base,rows,state,pivot,now)
+    full=dict(full,confluence=details)
+    if memory.get('invalid'):
+        return dict(full,direction='WAIT',side=None,signal_id=None,reason='Setup canceled: BTC reference stop or target reached'),details
+    if base.get('direction') not in ('UP','DOWN'):
+        return full,details
+    left=max(0,end+30-now)
+    if full.get('direction') in ('UP','DOWN'):
+        full.update(signal_id='prepare30:'+base['signal_id'],setup='V15 five-confirmation',reason='All five confirmations aligned')
+    else:
+        full.update(direction='PREPARE_BUY' if base['side']=='yes' else 'PREPARE_SELL',side=None,signal_id=None,prepare_id='prep:'+base['signal_id'],reason='Waiting for '+', '.join(k for k,v in details['checks'].items() if not v))
+    full['confirm_left']=left
+    return full,details
