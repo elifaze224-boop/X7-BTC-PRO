@@ -29,6 +29,8 @@ from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
 from pricing import evaluate as pricing_evaluate, ValueResearch
 VALUE=ValueResearch()
+from weather_research import WeatherResearch
+WEATHER=WeatherResearch()
 PROB=Tracker()
 PROB_TICKS={}
 PAPER=Journal()
@@ -217,6 +219,7 @@ def update_confluence(rows,now):
     return prep,prep_details
 
 def poll():
+    threading.Thread(target=WEATHER.run,args=(get,LOG.parent/'x7_weather.sqlite3'),daemon=True).start()
     threading.Thread(target=performance_worker,args=(get,BARS,STATE,LOCK),daemon=True).start()
     threading.Thread(target=run_order_flow,args=(get,STATE,LOCK),daemon=True).start()
     ticker=None; end=0; next_settle=0
@@ -347,6 +350,7 @@ def snapshot():
         s['probability_stats']=PROB.summary()
         s['pricing']=pricing_evaluate(s['probability'])
         s['pricing_stats']=VALUE.summary(now)
+        s['weather']=WEATHER.snapshot(now)
         history=s.get('performance_history') or {}
         s['performance_history']={k:v for k,v in history.items() if k!='rows'}
         s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
@@ -357,6 +361,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0]=='/export/weather.csv':
+            try:body=WEATHER.export()
+            except (OSError,ValueError,RuntimeError,sqlite3.Error):self.send_error(503);return
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-weather.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         elif self.path.split('?',1)[0] in ('/export/research.csv','/export/pricing.csv'):
             try:
                 with LOCK: body=VALUE.export() if self.path.split('?',1)[0]=='/export/pricing.csv' else RESEARCH.export()
