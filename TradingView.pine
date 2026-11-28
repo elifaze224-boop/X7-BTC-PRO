@@ -1,0 +1,120 @@
+//@version=6
+indicator("Kalshi BTC 15M Pro v1", overlay=true)
+// Designed for standard 1-minute BTC/USD spot candles.
+if not (timeframe.isminutes and timeframe.multiplier == 1)
+    runtime.error("Use a standard 1-minute BTC/USD chart.")
+
+manualStrike = input.float(0, "Official strike (0 = automatic proxy)", minval=0, step=0.01)
+manualEnd = input.time(0, "Manual strike: contract expiration (exact time)")
+checkpoint = input.int(5, "Minutes remaining at test checkpoint", minval=2, maxval=12)
+threshold = input.int(6, "Minimum signed score", minval=3, maxval=10)
+structureLen = input.int(12, "Structure lookback", minval=3)
+minAdx = input.float(20, "Minimum ADX", minval=0)
+showLevels = input.bool(true, "Show structure levels")
+webhook = input.bool(false, "Emit JSON on confirmed checkpoint")
+
+fast = ta.ema(close, 9)
+slow = ta.ema(close, 21)
+vwap = ta.vwap(hlc3, timeframe.change("1D"))
+rsi = ta.rsi(close, 14)
+[plusDI, minusDI, adx] = ta.dmi(14, 14)
+atr = ta.atr(14)
+[f5, s5] = request.security(syminfo.tickerid, "5", [ta.ema(close, 9)[1], ta.ema(close, 21)[1]], lookahead=barmerge.lookahead_on)
+[f15, s15] = request.security(syminfo.tickerid, "15", [ta.ema(close, 9)[1], ta.ema(close, 21)[1]], lookahead=barmerge.lookahead_on)
+res = ta.highest(high[1], structureLen)
+sup = ta.lowest(low[1], structureLen)
+sweepLow = low < sup and close > sup
+sweepHigh = high > res and close < res
+bosUp = ta.crossover(close, res)
+bosDown = ta.crossunder(close, sup)
+structureEvent = sweepLow and not sweepHigh ? 1 : sweepHigh and not sweepLow ? -1 : bosUp and not bosDown ? 1 : bosDown and not bosUp ? -1 : 0
+lastStructure = ta.valuewhen(structureEvent != 0, structureEvent, 0)
+barsSinceStructure = ta.barssince(structureEvent != 0)
+structure = not na(barsSinceStructure) and barsSinceStructure <= 5 ? lastStructure : 0
+
+endTime = time_close("15")
+newWindow = timeframe.change("15")
+var float proxyStrike = na
+// Previous minute HLC3 is only an approximation of the benchmark's average.
+if newWindow
+    proxyStrike := time - time[1] == 60000 ? hlc3[1] : na
+manualActive = manualStrike > 0 and manualEnd == endTime
+strike = manualActive ? manualStrike : proxyStrike
+minutesLeftAtClose = (endTime - time_close) / 60000.0
+clock = barstate.isrealtime ? timenow : time_close
+secondsLeft = int(math.max(0, math.ceil((endTime - clock) / 1000.0)))
+distance = close - strike
+// Rough volatility scaling, NOT a probability model.
+scaledDistance = atr > 0 ? distance / (atr * math.sqrt(math.max(minutesLeftAtClose, 1.0))) : na
+proxyScaled = atr > 0 ? (close - proxyStrike) / (atr * math.sqrt(math.max(minutesLeftAtClose, 1.0))) : na
+sgn(float a, float b) => a > b ? 1 : a < b ? -1 : 0
+baseScore = sgn(fast, slow) + sgn(close, vwap) + (rsi > 55 ? 1 : rsi < 45 ? -1 : 0) + 2 * sgn(f5, s5) + sgn(f15, s15) + 2 * structure
+score = baseScore + (scaledDistance > 0.5 ? 2 : scaledDistance < -0.5 ? -2 : 0)
+proxyScore = baseScore + (proxyScaled > 0.5 ? 2 : proxyScaled < -0.5 ? -2 : 0)
+ready = not na(f15) and not na(s15) and not na(vwap) and not na(atr) and not na(adx) and not na(strike) and atr > 0
+trending = adx >= minAdx
+bias = not ready or not trending ? 0 : score >= threshold ? 1 : score <= -threshold ? -1 : 0
+isCheckpoint = barstate.isconfirmed and minutesLeftAtClose == checkpoint
+// Proxy-only statistics: one frozen forecast per window, regardless of manual strike.
+var int pending = 0
+var int pendingEnd = na
+var float pendingStrike = na
+var int total = 0
+var int correct = 0
+var int skipped = 0
+if newWindow
+    pending := 0
+    pendingEnd := na
+    pendingStrike := na
+if isCheckpoint
+    if ready and trending and not na(proxyStrike) and math.abs(proxyScore) >= threshold
+        pending := proxyScore > 0 ? 1 : -1
+        pendingEnd := endTime
+        pendingStrike := proxyStrike
+    else
+        skipped += 1
+if barstate.isconfirmed and time_close == endTime and pending != 0 and pendingEnd == endTime
+    actual = hlc3 >= pendingStrike ? 1 : -1
+    total += 1
+    correct += pending == actual ? 1 : 0
+    pending := 0
+    pendingEnd := na
+    pendingStrike := na
+
+plot(fast, "EMA 9", color=color.yellow)
+plot(slow, "EMA 21", color=color.purple)
+plot(vwap, "Daily VWAP", color=color.aqua, linewidth=2)
+plot(strike, "Strike (official manual or proxy)", color=color.orange, linewidth=2, style=plot.style_stepline)
+plot(showLevels ? res : na, "Prior range high", color=color.new(color.red, 45), style=plot.style_stepline)
+plot(showLevels ? sup : na, "Prior range low", color=color.new(color.green, 45), style=plot.style_stepline)
+plotshape(barstate.isconfirmed and sweepLow, "Low sweep", shape.circle, location.belowbar, color=color.aqua, size=size.tiny)
+plotshape(barstate.isconfirmed and sweepHigh, "High sweep", shape.circle, location.abovebar, color=color.orange, size=size.tiny)
+plotshape(isCheckpoint and bias == 1, "Bullish checkpoint", shape.triangleup, location.belowbar, color=color.lime, size=size.small)
+plotshape(isCheckpoint and bias == -1, "Bearish checkpoint", shape.triangledown, location.abovebar, color=color.red, size=size.small)
+alertcondition(isCheckpoint and bias == 1, "Bullish checkpoint", "BTC bullish technical checkpoint")
+alertcondition(isCheckpoint and bias == -1, "Bearish checkpoint", "BTC bearish technical checkpoint")
+if webhook and isCheckpoint and ready
+    alert('{"symbol":"' + syminfo.tickerid + '","close":' + str.tostring(close) + ',"score":' + str.tostring(score) + ',"bias":' + str.tostring(bias) + ',"contract_end_ms":' + str.tostring(endTime) + '}', alert.freq_once_per_bar_close)
+
+var table dash = table.new(position.top_right, 2, 14, bgcolor=color.new(color.black, 12), border_width=1)
+row(int n, string name, string value, color c) =>
+    table.cell(dash, 0, n, name, text_color=color.white, text_size=size.small)
+    table.cell(dash, 1, n, value, text_color=c, text_size=size.small)
+trendText(float a, float b) => a > b ? "Bullish" : a < b ? "Bearish" : "Neutral"
+trendColor(float a, float b) => a > b ? color.lime : a < b ? color.red : color.silver
+fmt(float x) => na(x) ? "N/A" : str.tostring(x, "#.00")
+if barstate.islast
+    row(0, "BTC 15M PRO", "v1 / chart data", color.aqua)
+    row(1, "Live technical bias", bias == 1 ? "BULLISH" : bias == -1 ? "BEARISH" : "WAIT", bias == 1 ? color.lime : bias == -1 ? color.red : color.silver)
+    row(2, "Signed score (-10 to 10)", str.tostring(score), color.white)
+    row(3, "Time remaining", str.tostring(int(secondsLeft / 60)) + ":" + str.tostring(secondsLeft % 60, "00"), color.white)
+    row(4, "Strike source", manualActive ? "Manual official" : "Chart proxy", color.orange)
+    row(5, "Strike / USD", fmt(strike), color.orange)
+    row(6, "Distance / USD", fmt(distance), trendColor(distance, 0))
+    row(7, "1m trend", trendText(fast, slow), trendColor(fast, slow))
+    row(8, "5m confirmed", trendText(f5, s5), trendColor(f5, s5))
+    row(9, "15m confirmed", trendText(f15, s15), trendColor(f15, s15))
+    row(10, "RSI / ADX", fmt(rsi) + " / " + fmt(adx), color.white)
+    row(11, "Market structure", not trending ? "CHOP / WAIT" : structure == 1 ? "Bullish event" : structure == -1 ? "Bearish event" : "No recent event", trending ? color.white : color.orange)
+    row(12, "Proxy test accuracy", total > 0 ? str.tostring(100.0 * correct / total, "#.0") + "% (" + str.tostring(correct) + "/" + str.tostring(total) + ")" : "No samples", color.white)
+    row(13, "Proxy skipped checkpoints", str.tostring(skipped), color.silver)

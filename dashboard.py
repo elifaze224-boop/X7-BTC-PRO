@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Local read-only X7 BTC dashboard. No trading endpoints or credentials in browser."""
+import asyncio, base64, getpass, json, math, os, threading, time, webbrowser, csv
+from datetime import datetime, timezone
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
+import requests, websockets
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
+
+ROOT=Path(__file__).resolve().parent
+BASE='https://external-api.kalshi.com/trade-api/v2'
+WS='wss://external-api-ws.kalshi.com/trade-api/ws/v2'
+LOCK=threading.RLock()
+STATE={'market':None,'market_at':0,'benchmark':None,'feed':'Not connected','market_error':'','quote':None}
+BARS={}; PENDING={}; RESULTS={}
+LOG=ROOT/'observations.csv'
+
+def num(x):
+    try:
+        v=float(x); return v if math.isfinite(v) else None
+    except (ValueError,TypeError): return None
+
+def stamp(x):
+    return datetime.fromisoformat(x.replace('Z','+00:00')).timestamp()
+
+def get(path,params=None):
+    r=requests.get(BASE+path,params=params,timeout=8); r.raise_for_status(); return r.json()
+
+def auth(key_id,key):
+    ts=str(int(time.time()*1000)); msg=(ts+'GET'+'/trade-api/ws/v2').encode()
+    if isinstance(key,rsa.RSAPrivateKey):
+        sig=key.sign(msg,padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=32),hashes.SHA256())
+    elif isinstance(key,ed25519.Ed25519PrivateKey): sig=key.sign(msg)
+    else: raise ValueError('Unsupported key type')
+    return {'KALSHI-ACCESS-KEY':key_id,'KALSHI-ACCESS-TIMESTAMP':ts,'KALSHI-ACCESS-SIGNATURE':base64.b64encode(sig).decode()}
+
+def select(markets,now):
+    active=[m for m in markets if m.get('open_time') and m.get('close_time') and stamp(m['open_time'])<=now<stamp(m['close_time']) and m.get('status') in ('active','open')]
+    return min(active,key=lambda m:stamp(m['close_time']),default=None)
+
+def ema(a,n):
+    v=sum(a[:n])/n
+    for x in a[n:]: v+=(x-v)*2/(n+1)
+    return v
+
+def technical(now):
+    # Completed, contiguous one-minute BRTI candles only. No volume is supplied.
+    last=int(now//60)-1; rows=[]
+    while last in BARS and len(rows)<180:
+        b=BARS[last]
+        if b['first']>last*60+3 or b['last']<last*60+56 or b['count']<45: break
+        rows.append(b); last-=1
+    rows.reverse(); n=len(rows)
+    if n<22: return {'ready':False,'bars':n}
+    c=[b['c'] for b in rows]; d=[y-x for x,y in zip(c,c[1:])]; gains=[max(x,0) for x in d]; losses=[max(-x,0) for x in d]
+    g=sum(gains[:14])/14; l=sum(losses[:14])/14
+    for x,y in zip(gains[14:],losses[14:]): g=(g*13+x)/14; l=(l*13+y)/14
+    rsi=50 if g==l==0 else 100 if l==0 else 100-100/(1+g/l)
+    tr=[max(b['h']-b['l'],abs(b['h']-a['c']),abs(b['l']-a['c'])) for a,b in zip(rows,rows[1:])]
+    atr=sum(tr[:14])/14
+    for t in tr[14:]: atr=(atr*13+t)/14
+    hi=max(b['h'] for b in rows[-13:-1]); lo=min(b['l'] for b in rows[-13:-1]); b=rows[-1]
+    up=b['c']>hi; down=b['c']<lo; sweep_lo=b['l']<lo and b['c']>lo; sweep_hi=b['h']>hi and b['c']<hi
+    event='Bullish break' if up else 'Bearish break' if down else 'Both swept' if sweep_lo and sweep_hi else 'Low swept' if sweep_lo else 'High swept' if sweep_hi else 'None'
+    movement=sum(abs(x) for x in d[-14:]); efficiency=abs(c[-1]-c[-15])/movement if movement else 0
+    e9,e21=ema(c,9),ema(c,21); sign=lambda x: (x>0)-(x<0)
+    score=2*sign(e9-e21)+sign(c[-1]-c[-6])+sign(c[-1]-c[-16])+(1 if rsi>55 else -1 if rsi<45 else 0)+(1 if event in ('Bullish break','Low swept') else -1 if event in ('Bearish break','High swept') else 0)
+    return {'ready':True,'bars':n,'ema9':e9,'ema21':e21,'rsi':rsi,'atr':atr,'return5':c[-1]-c[-6],'return15':c[-1]-c[-16],'event':event,'efficiency':efficiency,'score':score,'bias':'Mixed / chop' if efficiency<.25 or abs(score)<4 else 'Bullish' if score>0 else 'Bearish'}
+
+def benchmark(msg):
+    if msg.get('index_id')!='BRTI':return
+    raw=msg.get('data',{}); raw=json.loads(raw) if isinstance(raw,str) else raw
+    p=num(raw.get('value')); ts=num(raw.get('time'))
+    if p is None or ts is None:return
+    t=ts/1000; now=time.time(); minute=int(t//60)
+    if abs(now-t)>30:return
+    avg=msg.get('avg_60s_data') or {}; final=msg.get('last_60s_windowed_average_15min') or {}
+    with LOCK:
+        prev=STATE['benchmark']
+        if prev and t<=prev['source_at']:return
+        STATE['benchmark']={'price':p,'source_at':t,'avg':num(avg.get('value')),'avg_count':avg.get('window_size'),'final':num(final.get('value')),'final_count':final.get('window_size'),'final_end':math.ceil(t/900)*900 if final else None}
+        b=BARS.setdefault(minute,{'o':p,'h':p,'l':p,'c':p,'first':t,'last':t,'count':0}); b.update(h=max(b['h'],p),l=min(b['l'],p),c=p,last=t,count=b['count']+1)
+        for k in list(BARS):
+            if k<minute-200:del BARS[k]
+
+async def stream(key_id,key):
+    delay=2
+    while True:
+        try:
+            with LOCK: STATE['feed']='Connecting'
+            async with websockets.connect(WS,additional_headers=auth(key_id,key),open_timeout=12,ping_interval=20,max_queue=256) as ws:
+                await ws.send(json.dumps({'id':1,'cmd':'subscribe','params':{'channels':['cfbenchmarks_value'],'index_ids':['BRTI']}}))
+                delay=2
+                with LOCK: STATE['feed']='Connected; waiting for BRTI'
+                subscribed=None; ticker_sid=None; req=2
+                while True:
+                    with LOCK: active=(STATE['market'] or {}).get('ticker')
+                    if active and active!=subscribed:
+                        # Reconnect only the ticker subscription; wait for unsubscribe ack.
+                        if ticker_sid is not None:
+                            await ws.send(json.dumps({'id':req,'cmd':'unsubscribe','params':{'sids':[ticker_sid]}})); req+=1; ticker_sid=None; subscribed=None
+                            while True:
+                                data=json.loads(await asyncio.wait_for(ws.recv(),timeout=15))
+                                if data.get('type')=='cfbenchmarks_value':benchmark(data['msg'])
+                                if data.get('type')=='unsubscribed':break
+                                if data.get('type')=='error':raise RuntimeError('Ticker unsubscribe failed')
+                        await ws.send(json.dumps({'id':req,'cmd':'subscribe','params':{'channels':['ticker'],'market_tickers':[active]}})); req+=1; subscribed=active
+                    try: data=json.loads(await asyncio.wait_for(ws.recv(),timeout=3))
+                    except asyncio.TimeoutError:continue
+                    typ=data.get('type'); msg=data.get('msg') or {}
+                    if typ=='cfbenchmarks_value':
+                        benchmark(msg)
+                        with LOCK:STATE['feed']='Streaming BRTI'
+                    elif typ=='subscribed' and msg.get('channel')=='ticker':ticker_sid=msg.get('sid')
+                    elif typ=='ticker':
+                        with LOCK:STATE['quote']={'ticker':msg.get('market_ticker'),'yes_bid_dollars':msg.get('yes_bid_dollars'),'yes_ask_dollars':msg.get('yes_ask_dollars'),'at':(num(msg.get('ts_ms')) or time.time()*1000)/1000}
+                    elif typ=='error':
+                        with LOCK:STATE['feed']='Subscription error '+str(msg.get('code','unknown'))
+                        raise RuntimeError('Subscription error '+str(msg.get('code','unknown')))
+        except Exception as exc:
+            with LOCK:STATE['feed']='Disconnected: '+type(exc).__name__
+            await asyncio.sleep(delay); delay=min(60,delay*2)
+
+def observe(m,now):
+    # One fixed observation per market, only if actually present near five minutes remaining.
+    ticker=m['ticker']; left=stamp(m['close_time'])-now
+    if not 285<=left<=300 or ticker in PENDING or ticker in RESULTS:return
+    b=STATE['benchmark']; t=technical(now); strike=num(m.get('floor_strike'))
+    if not b or now-b['source_at']>5 or not t['ready'] or strike is None or t['bias']=='Mixed / chop':return
+    PENDING[ticker]={'ticker':ticker,'observed_utc':datetime.now(timezone.utc).isoformat(),'close_time':m['close_time'],'bias':t['bias'],'score':t['score'],'strike':strike,'brti':b['price'],'result':'','correct':''}
+
+def settle():
+    for ticker,row in list(PENDING.items()):
+        if time.time()<stamp(row['close_time'])+30:continue
+        try:
+            m=get('/markets/'+quote(ticker,safe=''))['market']; result=m.get('result')
+            if result not in ('yes','no'):continue
+            row.update(result=result,correct=int((row['bias']=='Bullish')==(result=='yes')))
+            with LOG.open('a',newline='') as f:
+                w=csv.DictWriter(f,fieldnames=list(row));
+                if f.tell()==0:w.writeheader()
+                w.writerow(row)
+            with LOCK:RESULTS[ticker]=row; PENDING.pop(ticker,None)
+        except Exception:continue
+
+def poll():
+    ticker=None; end=0; next_settle=0
+    while True:
+        try:
+            now=time.time()
+            if ticker is None or now>=end:
+                m=select(get('/markets',{'series_ticker':'KXBTC15M','status':'open','limit':100}).get('markets',[]),time.time())
+                ticker=m['ticker'] if m else None; end=stamp(m['close_time']) if m else 0
+            else:m=get('/markets/'+quote(ticker,safe=''))['market']
+            now=time.time()
+            if m and not select([m],now):m=None;ticker=None
+            with LOCK:
+                STATE.update(market=m,market_at=now,market_error='')
+                if m:observe(m,now)
+            if now>=next_settle:settle();next_settle=now+30
+            time.sleep(3)
+        except Exception as exc:
+            with LOCK:STATE['market_error']=type(exc).__name__
+            ticker=None;time.sleep(10)
+
+def snapshot():
+    with LOCK:
+        now=time.time(); s=dict(STATE); s['now']=now; s['technical']=technical(now); s['sample']=len(RESULTS); s['correct']=sum(int(x['correct']) for x in RESULTS.values()); s['pending']=len(PENDING); return s
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path=='/': body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
+        elif self.path=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        else:self.send_error(404);return
+        self.send_response(200);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+    def log_message(self,*args):pass
+
+def main():
+    if LOG.exists():
+        with LOG.open(newline='') as f:
+            for row in csv.DictReader(f):RESULTS[row['ticker']]=row
+    print('X7 BTC PRO — read-only. Credentials stay on this Mac. Use a fresh, market-data-only key if available.')
+    key_id=os.getenv('KALSHI_KEY_ID') or input('Kalshi API key ID (Enter for public-only mode): ').strip()
+    if key_id:
+        path=os.getenv('KALSHI_KEY_FILE') or input('Private key file path (drag file here, then Enter): ').strip().strip('\"\'').replace('\\ ',' ')
+        try:key=serialization.load_pem_private_key(Path(path).expanduser().read_bytes(),password=None)
+        except Exception:raise SystemExit('Could not load private key. Check the original downloaded file and path.')
+        threading.Thread(target=lambda:asyncio.run(stream(key_id,key)),daemon=True).start()
+    else:STATE['feed']='Public-only mode; benchmark unavailable'
+    threading.Thread(target=poll,daemon=True).start()
+    server=ThreadingHTTPServer(('127.0.0.1',0),Handler);url=f'http://127.0.0.1:{server.server_port}/';print('Open '+url+' — Ctrl+C stops the dashboard.');webbrowser.open(url)
+    try:server.serve_forever()
+    except KeyboardInterrupt:pass
+    finally:server.server_close()
+if __name__=='__main__':main()

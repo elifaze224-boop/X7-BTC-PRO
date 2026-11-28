@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: x7-btc-pro
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python cloud.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: X7_DASHBOARD_PASSWORD
+        sync: false
+      - key: KALSHI_KEY_ID
+        sync: false
+      - key: KALSHI_PRIVATE_KEY
+        sync: false
