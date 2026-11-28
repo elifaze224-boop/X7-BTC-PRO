@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local read-only X7 BTC dashboard. No trading endpoints or credentials in browser."""
-import asyncio, base64, getpass, json, math, os, threading, time, webbrowser, csv
+import asyncio, base64, getpass, json, math, os, threading, time, webbrowser, csv, sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +15,9 @@ from smc import evaluate, Journal
 from signal_assistant import signal as smc_signal
 from ema_strategy import annotate as ema_annotate, signal as ema_signal, Trial
 from confluence import evaluate as confluence_evaluate, prepared as prepared_evaluate
+from research import Research
+RESEARCH=Research()
+POLL_SIGNALS={}
 PREPARE_MEMORY={}
 EMA_TRIALS={step:Trial() for step in (60,10,30)}
 CONF_TRIALS={name:Trial() for name in ('flow30','confluence30','prepare30')}
@@ -213,10 +216,18 @@ def poll():
                 bench=STATE.get('benchmark')
                 frames,alignment=SCALP.snapshot(now,BARS,bool(bench and now-bench['source_at']<=5 and STATE['feed']=='Streaming BRTI'))
                 SMC_STATE.update(evaluate(frames,alignment,STATE,now),at=now)
+                signals={}
                 for step,trial in EMA_TRIALS.items():
                     trial.load(LOG.parent/f'ema_atr_{step}.jsonl')
-                    trial.update(ema_signal(ema_annotate(frames[str(step)]['rows'],step),STATE,now,step),STATE,now)
-                update_confluence(ema_annotate(frames['30']['rows'],30),now)
+                    sig=ema_signal(ema_annotate(frames[str(step)]['rows'],step),STATE,now,step)
+                    trial.update(sig,STATE,now)
+                    if sig.get('signal_id') not in trial.rows and sig['direction']!='WAIT':
+                        sig.update(direction='WAIT',side=None,reason='Paper position already open or journal unavailable',signal_id=None)
+                    signals[step]=sig
+                rows30=ema_annotate(frames['30']['rows'],30)
+                primary,details=update_confluence(rows30,now)
+                POLL_SIGNALS.update(at=now,ticker=ticker,primary=primary,details=details,shadow=signals[10])
+                RESEARCH.collect(LOG.parent/'x7_research.sqlite3',rows30,STATE,primary,details,{**{f'ema{k}':v for k,v in EMA_TRIALS.items()},**CONF_TRIALS},now)
                 PAPER.load(LOG.parent/'paper_v7.jsonl')
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
                 PROB.load(LOG.parent/'probability_v9.jsonl')
@@ -285,17 +296,23 @@ def snapshot():
         s['smc_signal']=smc_signal(evaluate(s['chart_frames'],s['alignment'],STATE,now),STATE,now)
         # Copy frame rows; never mutate the cached chart objects.
         s['chart_frames']={k:dict(v,rows=ema_annotate(v['rows'],int(k))) for k,v in s['chart_frames'].items()}
-        signals={}
-        for step,trial in EMA_TRIALS.items():
-            sig=ema_signal(s['chart_frames'][str(step)]['rows'],STATE,now,step)
-            trial.load(LOG.parent/f'ema_atr_{step}.jsonl')
-            trial.update(sig,STATE,now)
-            if sig.get('signal_id') not in trial.rows and sig['direction']!='WAIT':
-                sig.update(direction='WAIT',reason='Paper position already open or journal unavailable',signal_id=None)
-            signals[step]=sig
-        s['signal'],s['confluence']=update_confluence(s['chart_frames']['30']['rows'],now)
+        # HTTP reads never open/close simulated positions. Only poll() does.
+        cached=POLL_SIGNALS
+        valid=(0<=now-cached.get('at',0)<=8 and cached.get('ticker')==market_ticker and market_ticker and not STATE.get('market_error') and STATE.get('feed')=='Streaming BRTI' and bench and 0<=now-bench.get('source_at',0)<=5 and STATE.get('market_at',0)>now-15)
+        if valid:
+            sig=dict(cached['primary']);s['confluence']=cached['details'];s['ema_shadow']=cached['shadow']
+            if sig.get('confirm_left') is not None:
+                sig['confirm_left']=max(0,sig['confirm_left']-(now-cached['at']))
+                if sig['confirm_left']<=0:sig.update(direction='WAIT',side=None,signal_id=None,prepare_id=None,reason='Confirmation window expired')
+            if sig.get('direction')!='WAIT':
+                q=STATE.get('quote') or {}; tf=STATE.get('trade_flow') or {}; sf=STATE.get('spot_flow') or {}
+                if q.get('ticker')!=market_ticker or not 0<=now-q.get('at',0)<=5 or (sig.get('direction') in ('UP','DOWN') and (tf.get('ticker')!=market_ticker or not 0<=now-tf.get('at',0)<=3 or not 0<=now-sf.get('at',0)<=3)):
+                    sig.update(direction='WAIT',side=None,signal_id=None,prepare_id=None,reason='Waiting for fresh quote / flow')
+            s['signal']=sig
+        else:
+            s['signal']={'direction':'WAIT','reason':'Waiting for fresh background scan','at':now,'ticker':market_ticker};s['confluence']={};s['ema_shadow']={'direction':'WAIT'}
         s['confluence_trials']={name:trial.summary() for name,trial in CONF_TRIALS.items()}
-        s['ema_shadow']=signals[10]
+        s['research']=RESEARCH.summary(now)
         s['ema_trial']={str(step):trial.summary() for step,trial in EMA_TRIALS.items()}
         s['paper']=PAPER.summary()
         s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
@@ -310,6 +327,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0]=='/export/research.csv':
+            try:
+                with LOCK: body=RESEARCH.export()
+            except (OSError,ValueError,RuntimeError,sqlite3.Error):self.send_error(503);return
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-research.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv','/export/prepare30.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
             with LOCK:
