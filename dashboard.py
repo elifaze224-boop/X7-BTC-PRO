@@ -6,6 +6,8 @@ SUP=Supervisor()
 RELIABILITY=Reliability()
 from challenge import Challenge
 CHALLENGE=Challenge()
+from precision import Precision
+PRECISION=Precision()
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -293,6 +295,7 @@ def poll():
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
                 PROB.load(LOG.parent/'probability_v9.jsonl')
                 model=estimate(STATE,BARS,PROB_TICKS,now)
+                PRECISION.scan(LOG.parent/'x7_precision_v25.sqlite3',frames,rows30,STATE,PIVOT_CACHE['value'],MOMENTUM['flows'],model,now)
                 PROB.observe(model,now)
                 VALUE.observe(LOG.parent/'x7_pricing.sqlite3',model,pricing_evaluate(model),primary,now)
             if now>=next_settle:
@@ -310,11 +313,13 @@ def poll():
                         with LOCK:VALUE.grade(vt,outcome)
                     except Exception:continue
                 try:
-                    with LOCK: challenge_pending=CHALLENGE.pending(now)
+                    with LOCK: challenge_pending=list(dict.fromkeys(CHALLENGE.pending(now)+PRECISION.pending(now)))
                     for ct in challenge_pending:
                         try:
                             outcome=get('/markets/'+quote(ct,safe=''))['market'].get('result')
-                            with LOCK:CHALLENGE.grade(ct,outcome,time.time())
+                            with LOCK:
+                                CHALLENGE.grade(ct,outcome,time.time())
+                                PRECISION.grade(ct,outcome,time.time())
                         except Exception:continue
                 except (sqlite3.Error,OSError):pass
                 next_settle=now+30
@@ -376,6 +381,7 @@ def system_status(s,now):
     issues={name:trial.error for name,trial in {**{f'ema{k}':v for k,v in EMA_TRIALS.items()},**CONF_TRIALS}.items() if trial.error}
     if (s.get('research') or {}).get('error'):issues['research']=s['research']['error']
     if CHALLENGE.error:issues['challenge']=CHALLENGE.error
+    if PRECISION.error:issues['precision']=PRECISION.error
     if STATE.get('pending_storage_error'):issues['pending']=STATE['pending_storage_error']
     return RELIABILITY.snapshot(now)|{'workers':SUP.snapshot(),'feeds':rows,'journal_issues':issues}
 
@@ -436,6 +442,7 @@ def snapshot():
         s['performance_history']={k:v for k,v in history.items() if k!='rows'}
         s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
         s['challenge']=CHALLENGE.snapshot()
+        s['precision']=PRECISION.snapshot()
         s['reliability']=system_status(s,now)
         s.pop('trade_flow',None)
         return s
@@ -444,6 +451,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0] in ('/export/precision.csv','/export/precision-evaluations.csv'):
+            kind=self.path.split('?',1)[0].split('/')[-1]
+            try:body=PRECISION.export() if kind=='precision.csv' else PRECISION.export_evaluations()
+            except (OSError,ValueError,sqlite3.Error):self.send_error(503);return
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-'+kind);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         elif self.path.split('?',1)[0]=='/export/challenge.csv':
             try:body=CHALLENGE.export()
             except (OSError,ValueError,sqlite3.Error):self.send_error(503);return

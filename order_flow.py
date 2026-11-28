@@ -30,7 +30,7 @@ def book_stats(payload):
         if not side:return None
         p,q=max(side,key=lambda x:x[1]);return {'price':p,'size':q}
     spread=1-y[0][0]-n[0][0] if y and n else None
-    return dict(yes=a,no=b,yes_pct=100*a/(a+b) if a+b else None,spread=round(spread,6) if spread is not None and spread>=-1e-8 else None,yes_wall=wall(y),no_wall=wall(n),yes_levels=len(y),no_levels=len(n))
+    return dict(yes=a,no=b,yes_pct=100*a/(a+b) if a+b else None,spread=round(spread,6) if spread is not None and spread>=-1e-8 else None,yes_wall=wall(y),no_wall=wall(n),yes_levels=len(y),no_levels=len(n),yes_best=y[0][0] if y else None,no_best=n[0][0] if n else None,yes_best_size=y[0][1] if y else None,no_best_size=n[0][1] if n else None)
 
 class TradeWindow:
     def __init__(self):
