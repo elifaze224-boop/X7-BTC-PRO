@@ -12,6 +12,7 @@ from advanced_flow import book_stream, spot_stream
 from brti_history import run as run_history, valid as valid_history_bar
 from scalp_chart import ScalpChart
 from smc import evaluate, Journal
+from signal_assistant import signal as scalp_signal
 from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
 PROB=Tracker()
@@ -254,6 +255,8 @@ def snapshot():
             else:flow.update(trades=None,trades_error='Waiting for fresh live trade feed')
             s['flow']=flow
         s['smc']=dict(SMC_STATE) if now-SMC_STATE.get('at',0)<=8 else {}
+        # Evaluate the current completed candles and fresh trade/quote state, not a cached prior contract.
+        s['signal']=scalp_signal(evaluate(s['chart_frames'],s['alignment'],STATE,now),STATE,now)
         s['paper']=PAPER.summary()
         s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
         s['probability_stats']=PROB.summary()
