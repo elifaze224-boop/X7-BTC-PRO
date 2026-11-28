@@ -13,6 +13,7 @@ from brti_history import run as run_history, valid as valid_history_bar
 from scalp_chart import ScalpChart
 from smc import evaluate, Journal
 from probability import estimate, Tracker
+from performance import worker as performance_worker, forward as performance_forward, export_csv
 PROB=Tracker()
 PROB_TICKS={}
 PAPER=Journal()
@@ -171,6 +172,7 @@ def settle():
         except Exception:continue
 
 def poll():
+    threading.Thread(target=performance_worker,args=(get,BARS,STATE,LOCK),daemon=True).start()
     threading.Thread(target=run_order_flow,args=(get,STATE,LOCK),daemon=True).start()
     ticker=None; end=0; next_settle=0
     while True:
@@ -255,6 +257,9 @@ def snapshot():
         s['paper']=PAPER.summary()
         s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
         s['probability_stats']=PROB.summary()
+        history=s.get('performance_history') or {}
+        s['performance_history']={k:v for k,v in history.items() if k!='rows'}
+        s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
         s.pop('trade_flow',None)
         return s
 
@@ -262,6 +267,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv'):
+            kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
+            with LOCK:body=export_csv(kind,list(PAPER.rows.values()),list(PROB.rows.values()),STATE.get('performance_history') or {})
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-'+kind+'.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         else:self.send_error(404);return
         self.send_response(200);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
     def log_message(self,*args):pass
