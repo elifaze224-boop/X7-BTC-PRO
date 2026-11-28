@@ -16,6 +16,8 @@ from signal_assistant import signal as smc_signal
 from ema_strategy import annotate as ema_annotate, signal as ema_signal, Trial
 from confluence import evaluate as confluence_evaluate, prepared as prepared_evaluate
 from research import Research
+from learning import Learning
+LEARNING=Learning()
 from momentum import pressure, ExitMonitor
 EXIT_MONITOR=ExitMonitor()
 SHADOW_MONITOR=ExitMonitor()
@@ -222,6 +224,7 @@ def update_confluence(rows,now):
     return prep,prep_details
 
 def poll():
+    threading.Thread(target=LEARNING.run,args=(LOG.parent/'x7_research.sqlite3',),daemon=True).start()
     threading.Thread(target=WEATHER.run,args=(get,LOG.parent/'x7_weather.sqlite3'),daemon=True).start()
     for city,worker in CITY_WEATHER.items():
         threading.Thread(target=worker.run,args=(get,LOG.parent/f'x7_weather_{city.lower()}.sqlite3'),daemon=True).start()
@@ -350,6 +353,7 @@ def snapshot():
         s['confluence_trials']={name:trial.summary() for name,trial in CONF_TRIALS.items()}
         s['momentum']={'flows':pressure(STATE,now),'warning':MOMENTUM.get('warning') if valid and 0<=now-(MOMENTUM.get('warning') or {}).get('at',0)<=8 else {'status':'STALE','reasons':['Waiting for background scan']}}
         s['research']=RESEARCH.summary(now)
+        s['learning']=LEARNING.snapshot()
         s['ema_trial']={str(step):trial.summary() for step,trial in EMA_TRIALS.items()}
         s['paper']=PAPER.summary()
         s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
