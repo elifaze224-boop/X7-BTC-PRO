@@ -15,6 +15,11 @@ POINT='https://api.weather.gov/points/40.779,-73.969'
 OBS='https://api.weather.gov/stations/KNYC/observations/latest'
 INTERVAL=120
 MAX_FORECAST_AGE=6*3600
+CITIES={
+ 'NYC':dict(series='KXHIGHNY',tz=TZ,point=POINT,obs=OBS,station=r'\bCLINYC\b|\bCentral Park\b',name='New York · Central Park'),
+ 'CHI':dict(series='KXHIGHCHI',tz=ZoneInfo('America/Chicago'),point='https://api.weather.gov/points/41.786,-87.752',obs='https://api.weather.gov/stations/KMDW/observations/latest',station=r'\bCLIMDW\b|\bMidway\b',name='Chicago · Midway'),
+ 'MIA':dict(series='KXHIGHMIA',tz=TZ,point='https://api.weather.gov/points/25.793,-80.291',obs='https://api.weather.gov/stations/KMIA/observations/latest',station=r'\bCLIMIA\b|\bMiami International\b',name='Miami · International Airport'),
+}
 MONTHS={m:i for i,m in enumerate('JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC'.split(),1)}
 
 def num(x):
@@ -27,8 +32,8 @@ def timestamp(x):
         d=datetime.fromisoformat(x.replace('Z','+00:00')); return d.timestamp() if d.tzinfo else None
     except (AttributeError,ValueError,TypeError): return None
 
-def event_date(ticker):
-    m=re.fullmatch(r'KXHIGHNY-(\d{2})([A-Z]{3})(\d{2})',ticker or '')
+def event_date(ticker,series=SERIES):
+    m=re.fullmatch(re.escape(series)+r'-(\d{2})([A-Z]{3})(\d{2})',ticker or '')
     if not m:return None
     try:return datetime(2000+int(m[1]),MONTHS[m[2]],int(m[3])).date()
     except (ValueError,KeyError):return None
@@ -39,7 +44,7 @@ def fetch_nws(url):
     if r.status_code!=200:raise RuntimeError('NWS HTTP '+str(r.status_code))
     return r.json()
 
-def parse_forecast(data,now):
+def parse_forecast(data,now,tz=TZ):
     p=data['properties']; issued=timestamp(p.get('updateTime'))
     if issued is None or not 0<=now-issued<=MAX_FORECAST_AGE:raise ValueError('Forecast issuance missing or stale')
     out={}
@@ -47,7 +52,7 @@ def parse_forecast(data,now):
         if row.get('isDaytime') is not True or row.get('temperatureUnit')!='F':continue
         start=timestamp(row.get('startTime')); end=timestamp(row.get('endTime')); high=num(row.get('temperature'))
         if start is None or end is None or end<=now or high is None or not -50<=high<=130:continue
-        local=datetime.fromtimestamp(start,TZ); local_end=datetime.fromtimestamp(end,TZ)
+        local=datetime.fromtimestamp(start,tz); local_end=datetime.fromtimestamp(end,tz)
         if local.hour>12 or local_end.date()!=local.date() or local_end.hour<15:continue
         out[local.date().isoformat()]={'high':high,'issued':issued,'period_start':start,'period_end':end,'description':str(row.get('shortForecast',''))[:100]}
     if not out:raise ValueError('No usable daytime forecast')
@@ -77,14 +82,14 @@ def prob(lo,hi,mean,sigma):
 def fee(p):
     x=Decimal(str(p)); return float((Decimal('.07')*x*(1-x)).quantize(Decimal('.01'),rounding=ROUND_CEILING))
 
-def evaluate(m,forecasts,now):
-    event=m.get('event_ticker'); day=event_date(event); ticker=m.get('ticker',''); local=datetime.fromtimestamp(now,TZ)
+def evaluate(m,forecasts,now,city="NYC"):
+    cfg=CITIES[city];event=m.get('event_ticker'); day=event_date(event,cfg['series']); ticker=m.get('ticker',''); local=datetime.fromtimestamp(now,cfg['tz'])
     close=timestamp(m.get('close_time')); opened=timestamp(m.get('open_time'))
     if day is None or not ticker.startswith(event+'-') or m.get('status') not in ('active','open') or m.get('market_type','binary')!='binary' or close is None or opened is None or not opened<=now<close:return None
     # Restrict to same/next day, before noon for same-day entries; avoid partial high forecasts.
     if day not in (local.date(),local.date()+timedelta(days=1)) or (day==local.date() and local.hour>=12):return None
     rules=str(m.get('rules_primary',''))+' '+str(m.get('rules_secondary',''))
-    if not re.search(r'\bCLINYC\b|\bCentral Park\b',rules,re.I) or not re.search(r'\b(highest|maximum|high temperature)\b',rules,re.I):return None
+    if not re.search(cfg['station'],rules,re.I) or not re.search(r'\b(highest|maximum|high temperature)\b',rules,re.I):return None
     if not re.search(r'National Weather Service|Weather Company|\bNWS\b',rules,re.I):return None
     band=bounds(m); f=forecasts.get(day.isoformat())
     if band is None or not f or not 0<=now-f['issued']<=MAX_FORECAST_AGE:return None
@@ -104,7 +109,8 @@ def evaluate(m,forecasts,now):
     return out
 
 class WeatherResearch:
-    def __init__(self):
+    def __init__(self,city="NYC"):
+        self.city=city;self.cfg=CITIES[city]
         self.lock=threading.Lock();self.data={'status':'Waiting for weather worker','at':0,'markets':[],'stats':{}};self.path=None
     def snapshot(self,now):
         with self.lock:out=dict(self.data)
@@ -167,21 +173,21 @@ class WeatherResearch:
                 if now>=next_forecast:
                     next_forecast=now+900
                     try:
-                        if forecast_url is None:forecast_url=fetch_nws(POINT)['properties']['forecast']
-                        forecasts=parse_forecast(fetch_nws(forecast_url),time.time())
+                        if forecast_url is None:forecast_url=fetch_nws(self.cfg['point'])['properties']['forecast']
+                        forecasts=parse_forecast(fetch_nws(forecast_url),time.time(),self.cfg['tz'])
                     except Exception:
                         forecasts={};forecast_url=None;next_forecast=now+INTERVAL
                 if now>=next_obs:
                     next_obs=now+600
-                    try:obs=parse_observation(fetch_nws(OBS),time.time())
+                    try:obs=parse_observation(fetch_nws(self.cfg['obs']),time.time())
                     except Exception:obs=None
-                raw=get('/markets',{'series_ticker':SERIES,'status':'open','limit':100})
+                raw=get('/markets',{'series_ticker':self.cfg['series'],'status':'open','limit':100})
                 if raw.get('cursor'):raise ValueError('Incomplete market listing')
-                now=time.time();rows=[r for m in raw.get('markets',[]) if (r:=evaluate(m,forecasts,now)) is not None]
+                now=time.time();rows=[r for m in raw.get('markets',[]) if (r:=evaluate(m,forecasts,now,self.city)) is not None]
                 self.record(db,rows,now)
                 rows.sort(key=lambda r:(r['date'],r['ticker']))
                 if obs and now-obs['at']>7200:obs=None
-                self.publish(status='Collecting NYC weather research' if rows else 'Waiting: no supported fresh forecast / open contract',at=now,markets=rows,forecasts=forecasts,observation=obs,stats=self.stats(db))
+                self.publish(status='Collecting '+self.city+' weather research' if rows else 'Waiting: no supported fresh forecast / open contract',at=now,markets=rows,forecasts=forecasts,observation=obs,stats=self.stats(db))
             except Exception as exc:
                 try:stats=self.stats(db) if db is not None else {}
                 except Exception:stats={}

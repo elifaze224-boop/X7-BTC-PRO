@@ -31,6 +31,9 @@ from pricing import evaluate as pricing_evaluate, ValueResearch
 VALUE=ValueResearch()
 from weather_research import WeatherResearch
 WEATHER=WeatherResearch()
+from multi_market import MultiMarket
+MULTI=MultiMarket()
+CITY_WEATHER={"CHI":WeatherResearch("CHI"),"MIA":WeatherResearch("MIA")}
 PROB=Tracker()
 PROB_TICKS={}
 PAPER=Journal()
@@ -220,6 +223,9 @@ def update_confluence(rows,now):
 
 def poll():
     threading.Thread(target=WEATHER.run,args=(get,LOG.parent/'x7_weather.sqlite3'),daemon=True).start()
+    for city,worker in CITY_WEATHER.items():
+        threading.Thread(target=worker.run,args=(get,LOG.parent/f'x7_weather_{city.lower()}.sqlite3'),daemon=True).start()
+    threading.Thread(target=MULTI.run,args=(get,LOG.parent/'x7_multi.sqlite3'),daemon=True).start()
     threading.Thread(target=performance_worker,args=(get,BARS,STATE,LOCK),daemon=True).start()
     threading.Thread(target=run_order_flow,args=(get,STATE,LOCK),daemon=True).start()
     ticker=None; end=0; next_settle=0
@@ -351,6 +357,7 @@ def snapshot():
         s['pricing']=pricing_evaluate(s['probability'])
         s['pricing_stats']=VALUE.summary(now)
         s['weather']=WEATHER.snapshot(now)
+        s['market_overview']={'crypto':MULTI.snapshot(now),'weather':{'NYC':s['weather'],**{city:w.snapshot(now) for city,w in CITY_WEATHER.items()}}}
         history=s.get('performance_history') or {}
         s['performance_history']={k:v for k,v in history.items() if k!='rows'}
         s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
@@ -361,6 +368,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0] in ('/export/multi.csv','/export/weather-chi.csv','/export/weather-mia.csv'):
+            kind=self.path.split('?',1)[0].split('/')[-1]
+            try:body=MULTI.export() if kind=='multi.csv' else CITY_WEATHER[kind.split('-')[1].split('.')[0].upper()].export()
+            except (OSError,ValueError,RuntimeError,sqlite3.Error):self.send_error(503);return
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-'+kind);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         elif self.path.split('?',1)[0]=='/export/weather.csv':
             try:body=WEATHER.export()
             except (OSError,ValueError,RuntimeError,sqlite3.Error):self.send_error(503);return
