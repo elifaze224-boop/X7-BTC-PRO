@@ -27,6 +27,8 @@ EMA_TRIALS={step:Trial() for step in (60,10,30)}
 CONF_TRIALS={name:Trial() for name in ('flow30','confluence30','prepare30','exit30')}
 from probability import estimate, Tracker
 from performance import worker as performance_worker, forward as performance_forward, export_csv
+from pricing import evaluate as pricing_evaluate, ValueResearch
+VALUE=ValueResearch()
 PROB=Tracker()
 PROB_TICKS={}
 PAPER=Journal()
@@ -248,7 +250,9 @@ def poll():
                 PAPER.load(LOG.parent/'paper_v7.jsonl')
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
                 PROB.load(LOG.parent/'probability_v9.jsonl')
-                PROB.observe(estimate(STATE,BARS,PROB_TICKS,now),now)
+                model=estimate(STATE,BARS,PROB_TICKS,now)
+                PROB.observe(model,now)
+                VALUE.observe(LOG.parent/'x7_pricing.sqlite3',model,pricing_evaluate(model),primary,now)
             if now>=next_settle:
                 settle()
                 with LOCK: pending=PROB.pending(now)
@@ -256,6 +260,12 @@ def poll():
                     try:
                         outcome=get('/markets/'+quote(row['ticker'],safe=''))['market'].get('result')
                         with LOCK:PROB.grade(row,outcome)
+                    except Exception:continue
+                with LOCK: value_pending=VALUE.pending(now)
+                for vt in value_pending:
+                    try:
+                        outcome=get('/markets/'+quote(vt,safe=''))['market'].get('result')
+                        with LOCK:VALUE.grade(vt,outcome)
                     except Exception:continue
                 next_settle=now+30
             time.sleep(3)
@@ -335,6 +345,8 @@ def snapshot():
         s['paper']=PAPER.summary()
         s['probability']=estimate(STATE,BARS,PROB_TICKS,now)
         s['probability_stats']=PROB.summary()
+        s['pricing']=pricing_evaluate(s['probability'])
+        s['pricing_stats']=VALUE.summary(now)
         history=s.get('performance_history') or {}
         s['performance_history']={k:v for k,v in history.items() if k!='rows'}
         s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
@@ -345,11 +357,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
-        elif self.path.split('?',1)[0]=='/export/research.csv':
+        elif self.path.split('?',1)[0] in ('/export/research.csv','/export/pricing.csv'):
             try:
-                with LOCK: body=RESEARCH.export()
+                with LOCK: body=VALUE.export() if self.path.split('?',1)[0]=='/export/pricing.csv' else RESEARCH.export()
             except (OSError,ValueError,RuntimeError,sqlite3.Error):self.send_error(503);return
-            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-research.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-'+('pricing' if self.path.split('?',1)[0]=='/export/pricing.csv' else 'research')+'.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         elif self.path.split('?',1)[0] in ('/export/scalp.csv','/export/forecast.csv','/export/history.csv','/export/ema60.csv','/export/ema10.csv','/export/ema30.csv','/export/flow30.csv','/export/confluence30.csv','/export/prepare30.csv','/export/exit30.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1].split('.')[0]
             with LOCK:
