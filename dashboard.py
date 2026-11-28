@@ -6,6 +6,8 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 import requests, websockets
+from pivot_projection import projection, HISTORY
+PIVOT_CACHE = {"minute": None, "value": None}
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
 
@@ -83,7 +85,7 @@ def benchmark(msg):
         STATE['benchmark']={'price':p,'source_at':t,'avg':num(avg.get('value')),'avg_count':avg.get('window_size'),'final':num(final.get('value')),'final_count':final.get('window_size'),'final_end':math.ceil(t/900)*900 if final else None}
         b=BARS.setdefault(minute,{'o':p,'h':p,'l':p,'c':p,'first':t,'last':t,'count':0}); b.update(h=max(b['h'],p),l=min(b['l'],p),c=p,last=t,count=b['count']+1)
         for k in list(BARS):
-            if k<minute-200:del BARS[k]
+            if k<minute-HISTORY:del BARS[k]
 
 async def stream(key_id,key):
     delay=2
@@ -167,12 +169,16 @@ def poll():
 
 def snapshot():
     with LOCK:
-        now=time.time(); s=dict(STATE); s['now']=now; s['technical']=technical(now); s['sample']=len(RESULTS); s['correct']=sum(int(x['correct']) for x in RESULTS.values()); s['pending']=len(PENDING); return s
+        now=time.time(); s=dict(STATE); s['now']=now; s['technical']=technical(now); s['sample']=len(RESULTS); s['correct']=sum(int(x['correct']) for x in RESULTS.values()); s['pending']=len(PENDING)
+        minute=int(now//60)
+        if PIVOT_CACHE['minute']!=minute:
+            PIVOT_CACHE.update(minute=minute,value=projection(BARS,now))
+        s['pivot']=dict(PIVOT_CACHE['value']); return s
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path=='/': body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
-        elif self.path=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
+        elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
         else:self.send_error(404);return
         self.send_response(200);self.send_header('Content-Type',typ);self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
     def log_message(self,*args):pass
