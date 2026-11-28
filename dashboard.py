@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Local read-only X7 BTC dashboard. No trading endpoints or credentials in browser."""
-import asyncio, base64, getpass, json, math, os, threading, time, webbrowser, csv, sqlite3
+import asyncio, base64, getpass, json, math, os, threading, time, webbrowser, csv, sqlite3, shutil
+from reliability import Supervisor, Reliability, feed_status, atomic_json
+SUP=Supervisor()
+RELIABILITY=Reliability()
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -127,10 +130,11 @@ def benchmark(msg):
             if k<minute-HISTORY:del BARS[k]
 
 async def stream(key_id,key):
+    with LOCK:STATE.update(feed='Reconnecting streams',quote=None,trade_flow=None,spot_flow=None,advanced_book=None)
     def invalidate():
         PIVOT_CACHE['minute']=None
         SCALP.rev+=1; SCALP.cache.clear()
-    threading.Thread(target=run_history,args=(BASE,lambda path:auth(key_id,key,path),BARS,STATE,LOCK,invalidate,SCALP.history),daemon=True).start()
+    SUP.start('history',run_history,(BASE,lambda path:auth(key_id,key,path),BARS,STATE,LOCK,invalidate,SCALP.history))
     await asyncio.gather(benchmark_stream(key_id,key), stream_trades(WS,lambda:auth(key_id,key),STATE,LOCK), book_stream(WS,lambda:auth(key_id,key),STATE,LOCK), spot_stream(STATE,LOCK))
 
 async def benchmark_stream(key_id,key):
@@ -178,6 +182,26 @@ def observe(m,now):
     b=STATE['benchmark']; t=technical(now); strike=num(m.get('floor_strike'))
     if not b or now-b['source_at']>5 or not t['ready'] or strike is None or t['bias']=='Mixed / chop':return
     PENDING[ticker]={'ticker':ticker,'observed_utc':datetime.now(timezone.utc).isoformat(),'close_time':m['close_time'],'bias':t['bias'],'score':t['score'],'strike':strike,'brti':b['price'],'result':'','correct':''}
+    save_pending()
+
+def save_pending():
+    try:
+        atomic_json(LOG.parent/'pending_observations.json',PENDING)
+        STATE['pending_storage_error']=''
+    except OSError:STATE['pending_storage_error']='Pending journal write failed'
+
+def restore_data():
+    if LOG.exists():
+        with LOG.open(newline='') as f:
+            for row in csv.DictReader(f):RESULTS[row['ticker']]=row
+    try:
+        data=json.loads((LOG.parent/'pending_observations.json').read_text())
+        if not isinstance(data,dict):raise ValueError('Invalid pending journal')
+        for ticker,row in data.items():
+            if ticker not in RESULTS and isinstance(row,dict) and row.get('ticker')==ticker and row.get('close_time'):
+                stamp(row['close_time']);PENDING[ticker]=row
+    except FileNotFoundError:pass
+    except (OSError,ValueError,TypeError):STATE['pending_storage_error']='Pending journal could not be fully restored'
 
 def settle():
     for ticker,row in list(PENDING.items()):
@@ -185,12 +209,15 @@ def settle():
         try:
             m=get('/markets/'+quote(ticker,safe=''))['market']; result=m.get('result')
             if result not in ('yes','no'):continue
-            row.update(result=result,correct=int((row['bias']=='Bullish')==(result=='yes')))
-            with LOG.open('a',newline='') as f:
-                w=csv.DictWriter(f,fieldnames=list(row));
-                if f.tell()==0:w.writeheader()
-                w.writerow(row)
-            with LOCK:RESULTS[ticker]=row; PENDING.pop(ticker,None)
+            with LOCK:
+                row=dict(row,result=result,correct=int((row['bias']=='Bullish')==(result=='yes')))
+                if ticker not in RESULTS:
+                    with LOG.open('a',newline='') as f:
+                        w=csv.DictWriter(f,fieldnames=list(row))
+                        if f.tell()==0:w.writeheader()
+                        w.writerow(row);f.flush();os.fsync(f.fileno())
+                    RESULTS[ticker]=row
+                PENDING.pop(ticker,None);save_pending()
         except Exception:continue
 
 def update_confluence(rows,now):
@@ -224,13 +251,13 @@ def update_confluence(rows,now):
     return prep,prep_details
 
 def poll():
-    threading.Thread(target=LEARNING.run,args=(LOG.parent/'x7_research.sqlite3',),daemon=True).start()
-    threading.Thread(target=WEATHER.run,args=(get,LOG.parent/'x7_weather.sqlite3'),daemon=True).start()
+    SUP.start('learning',LEARNING.run,(LOG.parent/'x7_research.sqlite3',))
+    SUP.start('weather-NYC',WEATHER.run,(get,LOG.parent/'x7_weather.sqlite3'))
     for city,worker in CITY_WEATHER.items():
-        threading.Thread(target=worker.run,args=(get,LOG.parent/f'x7_weather_{city.lower()}.sqlite3'),daemon=True).start()
-    threading.Thread(target=MULTI.run,args=(get,LOG.parent/'x7_multi.sqlite3'),daemon=True).start()
-    threading.Thread(target=performance_worker,args=(get,BARS,STATE,LOCK),daemon=True).start()
-    threading.Thread(target=run_order_flow,args=(get,STATE,LOCK),daemon=True).start()
+        SUP.start('weather-'+city,worker.run,(get,LOG.parent/f'x7_weather_{city.lower()}.sqlite3'))
+    SUP.start('crypto',MULTI.run,(get,LOG.parent/'x7_multi.sqlite3'))
+    SUP.start('performance',performance_worker,(get,BARS,STATE,LOCK))
+    SUP.start('orderbook-poll',run_order_flow,(get,STATE,LOCK))
     ticker=None; end=0; next_settle=0
     while True:
         try:
@@ -309,6 +336,37 @@ def chart_history(now):
         out.append(row)
     return out
 
+def start_background(key_id=None,key=None):
+    RELIABILITY.configure(LOG.parent)
+    restore_data()
+    SUP.start('heartbeat',RELIABILITY.heartbeat_loop)
+    SUP.start('backup',RELIABILITY.backup_loop,(LOCK,))
+    if key_id:SUP.start('streams',lambda:asyncio.run(stream(key_id,key)))
+    else:STATE['feed']='Public-only mode; benchmark unavailable'
+    SUP.start('btc-poll',poll)
+
+def system_status(s,now):
+    b=s.get('benchmark') or {};q=s.get('quote') or {};tf=STATE.get('trade_flow') or {};sf=s.get('spot_flow') or {};ticker=(s.get('market') or {}).get('ticker')
+    rows=[feed_status('BTC benchmark',b.get('source_at'),now,5,s.get('feed',''),s.get('feed')!='Streaming BRTI'),
+          feed_status('BTC market scan',s.get('market_at'),now,15,s.get('market_error') or ('Market available' if ticker else 'No open market'),bool(s.get('market_error') or not ticker)),
+          feed_status('BTC paper engine',POLL_SIGNALS.get('at'),now,8,'Last completed strategy scan',bool(s.get('market_error'))),
+          feed_status('Kalshi quotes',q.get('at'),now,5,'Current contract' if ticker and q.get('ticker')==ticker else 'Wrong / no contract',not ticker or q.get('ticker')!=ticker),
+          feed_status('Kalshi executed flow',tf.get('at'),now,3,tf.get('trades_error') or '60s window',not ticker or tf.get('ticker')!=ticker or not (tf.get('trades') or {}).get('complete')),
+          feed_status('Coinbase executed flow',sf.get('at'),now,3,sf.get('status',''),not bool(sf.get('data')))]
+    overview=s.get('market_overview') or {}
+    for name in ('ETH','SOL'):
+        data=(overview.get('crypto') or {}).get(name) or {};status=data.get('status','Waiting for scan')
+        rows.append(feed_status(name+' scan',data.get('at'),now,90,status,any(x in status.lower() for x in ('unavailable','stale','waiting','no active'))))
+    for city in ('NYC','CHI','MIA'):
+        data=(overview.get('weather') or {}).get(city) or {};status=data.get('status','Waiting for scan')
+        rows.append(feed_status(city+' weather',data.get('at'),now,300,status,not status.startswith('Collecting')))
+    data=s.get('learning') or {};status=data.get('status','Waiting for research database')
+    rows.append(feed_status('Learning scan',data.get('at'),now,150,status,'unavailable' in status.lower() or 'not ready' in status.lower()))
+    issues={name:trial.error for name,trial in {**{f'ema{k}':v for k,v in EMA_TRIALS.items()},**CONF_TRIALS}.items() if trial.error}
+    if (s.get('research') or {}).get('error'):issues['research']=s['research']['error']
+    if STATE.get('pending_storage_error'):issues['pending']=STATE['pending_storage_error']
+    return RELIABILITY.snapshot(now)|{'workers':SUP.snapshot(),'feeds':rows,'journal_issues':issues}
+
 def snapshot():
     with LOCK:
         now=time.time(); s=dict(STATE); s['now']=now; s['technical']=technical(now); s['sample']=len(RESULTS); s['correct']=sum(int(x['correct']) for x in RESULTS.values()); s['pending']=len(PENDING)
@@ -365,6 +423,7 @@ def snapshot():
         history=s.get('performance_history') or {}
         s['performance_history']={k:v for k,v in history.items() if k!='rows'}
         s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
+        s['reliability']=system_status(s,now)
         s.pop('trade_flow',None)
         return s
 
@@ -372,6 +431,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0]=='/export/backup.zip':
+            try:
+                if RELIABILITY.backup_path is None:raise FileNotFoundError()
+                f=(RELIABILITY.backup_path/'latest.zip').open('rb')
+            except OSError:self.send_error(503,'No completed backup yet');return
+            with f:
+                self.send_response(200);self.send_header('Content-Type','application/zip');self.send_header('Content-Disposition','attachment; filename=x7-research-backup.zip');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(os.fstat(f.fileno()).st_size));self.end_headers();shutil.copyfileobj(f,self.wfile)
+            return
         elif self.path.split('?',1)[0] in ('/export/multi.csv','/export/weather-chi.csv','/export/weather-mia.csv'):
             kind=self.path.split('?',1)[0].split('/')[-1]
             try:body=MULTI.export() if kind=='multi.csv' else CITY_WEATHER[kind.split('-')[1].split('.')[0].upper()].export()
@@ -397,18 +464,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
 
 def main():
-    if LOG.exists():
-        with LOG.open(newline='') as f:
-            for row in csv.DictReader(f):RESULTS[row['ticker']]=row
     print('X7 BTC PRO — read-only. Credentials stay on this Mac. Use a fresh, market-data-only key if available.')
     key_id=os.getenv('KALSHI_KEY_ID') or input('Kalshi API key ID (Enter for public-only mode): ').strip()
+    key=None
     if key_id:
         path=os.getenv('KALSHI_KEY_FILE') or input('Private key file path (drag file here, then Enter): ').strip().strip('\"\'').replace('\\ ',' ')
         try:key=serialization.load_pem_private_key(Path(path).expanduser().read_bytes(),password=None)
         except Exception:raise SystemExit('Could not load private key. Check the original downloaded file and path.')
-        threading.Thread(target=lambda:asyncio.run(stream(key_id,key)),daemon=True).start()
-    else:STATE['feed']='Public-only mode; benchmark unavailable'
-    threading.Thread(target=poll,daemon=True).start()
+    start_background(key_id,key)
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler);url=f'http://127.0.0.1:{server.server_port}/';print('Open '+url+' — Ctrl+C stops the dashboard.');webbrowser.open(url)
     try:server.serve_forever()
     except KeyboardInterrupt:pass

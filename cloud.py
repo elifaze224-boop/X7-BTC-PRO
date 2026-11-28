@@ -1,5 +1,5 @@
 """X7 hosted entrypoint; credentials stay on server. No order endpoints."""
-import os, hmac, base64, threading, asyncio, csv
+import os, hmac, base64
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 from cryptography.hazmat.primitives import serialization
@@ -21,16 +21,12 @@ def main():
     key_id=os.getenv('KALSHI_KEY_ID','').strip()
     pem=os.getenv('KALSHI_PRIVATE_KEY','')
     path=os.getenv('KALSHI_KEY_FILE','')
+    key=None
     if key_id:
         try: key=serialization.load_pem_private_key(pem.encode() if pem else Path(path).read_bytes(),password=None)
         except Exception: raise SystemExit('Kalshi key could not be loaded; check hosting secrets.')
-        threading.Thread(target=lambda:asyncio.run(d.stream(key_id,key)),daemon=True).start()
-    else: d.STATE['feed']='Public-only mode; benchmark unavailable'
     d.LOG=Path(os.environ.get('X7_DATA_DIR',str(d.ROOT)))/'observations.csv'
     d.LOG.parent.mkdir(parents=True,exist_ok=True)
-    if d.LOG.exists():
-        with d.LOG.open(newline='') as f:
-            for row in csv.DictReader(f): d.RESULTS[row['ticker']]=row
-    threading.Thread(target=d.poll,daemon=True).start()
+    d.start_background(key_id,key)
     with ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),CloudHandler) as server: server.serve_forever()
 if __name__=='__main__':main()
