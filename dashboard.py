@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 import requests, websockets
 from pivot_projection import projection, HISTORY
+from order_flow import run as run_order_flow
 PIVOT_CACHE = {"minute": None, "value": None}
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
@@ -148,6 +149,7 @@ def settle():
         except Exception:continue
 
 def poll():
+    threading.Thread(target=run_order_flow,args=(get,STATE,LOCK),daemon=True).start()
     ticker=None; end=0; next_settle=0
     while True:
         try:
