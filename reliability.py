@@ -3,7 +3,7 @@ import json, os, sqlite3, threading, time, shutil, tempfile, zipfile
 from pathlib import Path
 from contextlib import closing
 
-DB_FILES=('x7_research.sqlite3','x7_pricing.sqlite3','x7_weather.sqlite3','x7_weather_chi.sqlite3','x7_weather_mia.sqlite3','x7_multi.sqlite3')
+DB_FILES=('x7_research.sqlite3','x7_pricing.sqlite3','x7_weather.sqlite3','x7_weather_chi.sqlite3','x7_weather_mia.sqlite3','x7_multi.sqlite3','x7_challenge.sqlite3')
 JOURNALS=('observations.csv','pending_observations.json','ema_atr_10.jsonl','ema_atr_30.jsonl','ema_atr_60.jsonl','flow30_v14.jsonl','confluence30_v14.jsonl','prepare30_v15.jsonl','exit30_v17.jsonl','paper_v7.jsonl','probability_v9.jsonl')
 
 def atomic_json(path,data):

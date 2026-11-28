@@ -4,6 +4,8 @@ import asyncio, base64, getpass, json, math, os, threading, time, webbrowser, cs
 from reliability import Supervisor, Reliability, feed_status, atomic_json
 SUP=Supervisor()
 RELIABILITY=Reliability()
+from challenge import Challenge
+CHALLENGE=Challenge()
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -285,6 +287,7 @@ def poll():
                 rows30=ema_annotate(frames['30']['rows'],30)
                 primary,details=update_confluence(rows30,now)
                 POLL_SIGNALS.update(at=now,ticker=ticker,primary=primary,details=details,shadow=signals[10])
+                CHALLENGE.scan(LOG.parent/'x7_challenge.sqlite3',rows30,STATE,PIVOT_CACHE['value'],MOMENTUM['flows'],now)
                 RESEARCH.collect(LOG.parent/'x7_research.sqlite3',rows30,STATE,primary,details,{**{f'ema{k}':v for k,v in EMA_TRIALS.items()},**CONF_TRIALS},now)
                 PAPER.load(LOG.parent/'paper_v7.jsonl')
                 PAPER.update(SMC_STATE,STATE,now,stamp(m['close_time']) if m else None)
@@ -306,6 +309,14 @@ def poll():
                         outcome=get('/markets/'+quote(vt,safe=''))['market'].get('result')
                         with LOCK:VALUE.grade(vt,outcome)
                     except Exception:continue
+                try:
+                    with LOCK: challenge_pending=CHALLENGE.pending(now)
+                    for ct in challenge_pending:
+                        try:
+                            outcome=get('/markets/'+quote(ct,safe=''))['market'].get('result')
+                            with LOCK:CHALLENGE.grade(ct,outcome,time.time())
+                        except Exception:continue
+                except (sqlite3.Error,OSError):pass
                 next_settle=now+30
             time.sleep(3)
         except Exception as exc:
@@ -364,6 +375,7 @@ def system_status(s,now):
     rows.append(feed_status('Learning scan',data.get('at'),now,150,status,'unavailable' in status.lower() or 'not ready' in status.lower()))
     issues={name:trial.error for name,trial in {**{f'ema{k}':v for k,v in EMA_TRIALS.items()},**CONF_TRIALS}.items() if trial.error}
     if (s.get('research') or {}).get('error'):issues['research']=s['research']['error']
+    if CHALLENGE.error:issues['challenge']=CHALLENGE.error
     if STATE.get('pending_storage_error'):issues['pending']=STATE['pending_storage_error']
     return RELIABILITY.snapshot(now)|{'workers':SUP.snapshot(),'feeds':rows,'journal_issues':issues}
 
@@ -423,6 +435,7 @@ def snapshot():
         history=s.get('performance_history') or {}
         s['performance_history']={k:v for k,v in history.items() if k!='rows'}
         s['performance_forward']=performance_forward(list(PAPER.rows.values()),list(PROB.rows.values()))
+        s['challenge']=CHALLENGE.snapshot()
         s['reliability']=system_status(s,now)
         s.pop('trade_flow',None)
         return s
@@ -431,6 +444,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?',1)[0] in ('/','/index.html'): body=(ROOT/'index.html').read_bytes(); typ='text/html; charset=utf-8'
         elif self.path.split('?',1)[0]=='/data':body=json.dumps(snapshot(),allow_nan=False).encode(); typ='application/json'
+        elif self.path.split('?',1)[0]=='/export/challenge.csv':
+            try:body=CHALLENGE.export()
+            except (OSError,ValueError,sqlite3.Error):self.send_error(503);return
+            self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename=x7-paper-challenge.csv');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         elif self.path.split('?',1)[0]=='/export/backup.zip':
             try:
                 if RELIABILITY.backup_path is None:raise FileNotFoundError()
