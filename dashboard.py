@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 import requests, websockets
 from pivot_projection import projection, HISTORY
-from order_flow import run as run_order_flow
+from order_flow import run as run_order_flow, stream_trades
 PIVOT_CACHE = {"minute": None, "value": None}
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
@@ -89,6 +89,9 @@ def benchmark(msg):
             if k<minute-HISTORY:del BARS[k]
 
 async def stream(key_id,key):
+    await asyncio.gather(benchmark_stream(key_id,key), stream_trades(WS,lambda:auth(key_id,key),STATE,LOCK))
+
+async def benchmark_stream(key_id,key):
     delay=2
     while True:
         try:
@@ -175,7 +178,17 @@ def snapshot():
         minute=int(now//60)
         if PIVOT_CACHE['minute']!=minute:
             PIVOT_CACHE.update(minute=minute,value=projection(BARS,now))
-        s['pivot']=dict(PIVOT_CACHE['value']); return s
+        s['pivot']=dict(PIVOT_CACHE['value'])
+        market_ticker=(s.get('market') or {}).get('ticker')
+        if market_ticker:
+            flow=dict(s.get('flow') or {}) if (s.get('flow') or {}).get('ticker')==market_ticker else {'ticker':market_ticker,'book':None,'book_error':''}
+            trade=s.get('trade_flow') or {}
+            if trade.get('ticker')==market_ticker and now-trade.get('at',0)<=3:
+                flow.update(trades=trade.get('trades'),trades_error=trade.get('trades_error',''))
+            else:flow.update(trades=None,trades_error='Waiting for fresh live trade feed')
+            s['flow']=flow
+        s.pop('trade_flow',None)
+        return s
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
